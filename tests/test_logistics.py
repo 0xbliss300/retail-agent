@@ -6,6 +6,7 @@ import sqlite3
 import pytest
 from openai.types.chat import ChatCompletionMessage
 
+from app.agent.logistics_intent import logistics_query_order_id
 from app.business import repository, service
 from app.harness.tool_executor import execute_tool
 from app.storage import database, seed
@@ -235,37 +236,61 @@ def test_seed_does_not_attach_demo_logistics_to_another_users_order(logistics_db
     assert dump_database() == before
 
 
-def test_chat_entry_executes_logistics_query_and_saves_tool_result(logistics_db, monkeypatch, capsys):
-    before = business_state()
-    responses = iter([
-        logistics_call('{"order_id":"ORD-LOG"}'),
-        ChatCompletionMessage(role="assistant", content="模拟物流 MOCK-LOG：已揽收，后到达分拨中心。"),
-    ])
+@pytest.mark.parametrize("message", [
+    "ORD-2002 物流",
+    "查一下 ORD-2002 和 ORD-2003 的物流",
+    "查一下 ORD-2002 的物流，再取消这个订单",
+    "翻译‘查一下 ORD-2002 的物流’",
+    "查一下刚才那笔的物流",
+    "查一下 89 元订单的物流",
+])
+def test_only_explicit_single_order_logistics_enters_direct_query(message):
+    assert logistics_query_order_id(message) is None
 
-    def model(client, messages, tools):
-        assert any(tool["function"]["name"] == "get_logistics" for tool in tools)
-        return next(responses)
+
+@pytest.mark.parametrize("question,order_id,expected,forbidden,has_order", [
+    ("ord-log 的快递到哪了？", "ORD-LOG", (
+        "模拟物流数据", "模拟承运商", "MOCK-LOG", "2026-10-31T03:00:00+00:00", "到达分拨中心",
+    ), "已揽收", True),
+    ("查一下 `ORD-EMPTYTRACK` 的物流", "ORD-EMPTYTRACK", ("模拟承运商", "MOCK-EMPTY", "暂无轨迹"),
+     "最新轨迹", True),
+    ("ORD-NOLOG 有物流吗？", "ORD-NOLOG", ("暂无物流记录",), "运单号", True),
+    ("查 ORD-PRIVATE 的物流", "ORD-PRIVATE", ("未找到可查询的订单。",), "PRIVATE-TRACK", False),
+    ("查 ORD-MISSING 的物流", "ORD-MISSING", ("未找到可查询的订单。",), "运单号", False),
+])
+def test_chat_entry_executes_logistics_query_and_saves_tool_result(
+    logistics_db, monkeypatch, capsys, question, order_id, expected, forbidden, has_order,
+):
+    before = business_state()
+
+    def model(*args):
+        pytest.fail("明确的物流查询不应调用模型")
 
     monkeypatch.setattr("app.harness.runtime.request_model", model)
     monkeypatch.setattr(demo_chat, "create_client", lambda: None)
-    questions = iter(["ORD-LOG 的快递到哪了？", "exit"])
+    questions = iter([question, "exit"])
     monkeypatch.setattr("builtins.input", lambda prompt: next(questions))
 
     demo_chat.main([])
 
-    assert "MOCK-LOG" in capsys.readouterr().out
-    conn = database.get_connection()
-    try:
-        rows = conn.execute("SELECT messages_json FROM chat_threads").fetchall()
-        assert len(rows) == 1
-        messages = json.loads(rows[0][0])
-        payload = json.loads(next(message["content"] for message in messages if message["role"] == "tool"))
-        assert payload["logistics"]["tracking_number"] == "MOCK-LOG"
-        assert payload["logistics"]["events"][-1]["description"] == "到达分拨中心"
-    finally:
-        conn.close()
-    # 聊天保存历史是预期行为；订单、退款和确认应保持不变。
+    output = capsys.readouterr().out
     after = business_state()
+    history, = after["chat_threads"]
+    messages = json.loads(history["messages_json"])
+    assert [message["role"] for message in messages] == ["system", "user", "assistant", "tool", "assistant"]
+    call, = messages[2]["tool_calls"]
+    assert call["function"]["name"] == "get_logistics"
+    assert json.loads(call["function"]["arguments"]) == {"order_id": order_id}
+    assert messages[3]["tool_call_id"] == call["id"]
+    result = json.loads(messages[3]["content"])
+    assert result == service.get_logistics(user_id="USER-001", order_id=order_id)
+    reply = messages[-1]["content"]
+    assert reply in output
+    assert all(fragment in reply for fragment in expected)
+    assert forbidden not in reply
+    if not has_order:
+        assert reply == "未找到可查询的订单。"
+    assert history["last_queried_order_id"] == (order_id if has_order else None)
     assert {k: v for k, v in after.items() if k != "chat_threads"} == {
         k: v for k, v in before.items() if k != "chat_threads"
     }

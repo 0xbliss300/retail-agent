@@ -11,6 +11,7 @@ from openai.types.chat import ChatCompletionMessage
 from app import main
 from app.agent.model_client import stream_model
 from app.business.service import check_cancel_eligibility
+from app.harness import tool_executor
 from app.storage import database, persistence, seed
 
 
@@ -169,6 +170,81 @@ def test_chat_stream_outputs_tokens_and_saves_history(api_client, monkeypatch):
     assert len(rows) == 1
     assert rows[0]["version"] == 1
     assert json.loads(rows[0]["messages_json"])[-1]["content"] == "你好"
+
+
+@pytest.mark.parametrize("endpoint,outcome", [
+    ("/chat/stream", "success"),
+    ("/chat/stream", "timeout"),
+    ("/chat", "timeout"),
+    ("/chat", "mismatch"),
+    ("/chat", "exception"),
+])
+def test_direct_logistics_replies_only_from_matching_tool_result(
+    api_client, tmp_path, monkeypatch, endpoint, outcome,
+):
+    seed.seed_orders()
+    seed.seed_logistics()
+    trace_path = tmp_path / "trace.jsonl"
+    monkeypatch.setenv("TRACE_PATH", str(trace_path))
+    monkeypatch.setenv("TRACE_ENABLED", "true")
+
+    def forbid_model(*args):
+        pytest.fail("明确的物流查询不应调用模型")
+
+    monkeypatch.setattr("app.harness.runtime.request_model", forbid_model)
+    monkeypatch.setattr("app.harness.runtime.stream_model", forbid_model)
+    if outcome == "timeout":
+        monkeypatch.setattr(
+            tool_executor, "_run_with_timeout", lambda *_: {"ok": False, "error": "TOOL_TIMEOUT"},
+        )
+    elif outcome in {"mismatch", "exception"}:
+        read_logistics = tool_executor.get_logistics
+
+        def bad_logistics(**kwargs):
+            if outcome == "exception":
+                raise RuntimeError("测试工具异常")
+            return {**read_logistics(**kwargs), "order_id": "ORD-OTHER"}
+
+        monkeypatch.setattr(tool_executor, "get_logistics", bad_logistics)
+
+    response = api_client.post(endpoint, json={"message": "查一下 ORD-2002 的物流"})
+    assert response.status_code == 200
+    if endpoint.endswith("/stream"):
+        events = parse_sse(response.text)
+        done = next(data for event, data in events if event == "done")
+        assert [data["text"] for event, data in events if event == "token"] == [done["reply"]]
+    else:
+        done = response.json()
+
+    reply = done["reply"]
+    history = persistence.load_conversation(
+        user_id="USER-001", session_id=done["session_id"], thread_id=done["thread_id"],
+    )
+    assert history["last_queried_order_id"] == ("ORD-2002" if outcome == "success" else None)
+    tool_message, saved_reply = history["messages"][-2:]
+    result = json.loads(tool_message["content"])
+    assert saved_reply == {"role": "assistant", "content": reply}
+    if outcome == "success":
+        logistics = result["logistics"]
+        latest = logistics["events"][-1]
+        assert all(field in reply for field in (
+            result["order_id"], logistics["carrier"], logistics["tracking_number"],
+            latest["description"], latest["occurred_at"],
+        ))
+    else:
+        assert reply == "本次未能确认物流信息，请稍后重试。"
+        if outcome == "mismatch":
+            assert result["order_id"] == "ORD-OTHER"
+            assert result["logistics"]["tracking_number"] == "MOCK2002001"
+        else:
+            error = "TOOL_TIMEOUT" if outcome == "timeout" else "TOOL_ERROR"
+            assert result == {"ok": False, "error": error}
+
+    traces = [json.loads(line) for line in trace_path.read_text(encoding="utf-8").splitlines()]
+    tool_trace, = [event for event in traces if event["event"] == "tool.call"]
+    assert tool_trace["tool"] == "get_logistics" and tool_trace["source"] == "runtime"
+    assert tool_trace["attempts"] == (2 if outcome == "timeout" else 1)
+    assert not any(event["event"] == "model.start" for event in traces)
 
 
 def test_chat_stream_prepares_then_confirms_a_cancel(api_client, monkeypatch):

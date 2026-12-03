@@ -14,8 +14,10 @@ from datetime import UTC, datetime
 from functools import partial
 from time import monotonic
 from types import SimpleNamespace
+from uuid import uuid4
 
 from app.agent.confirmation_intent import classify_confirmation_intent, confirmation_command
+from app.agent.logistics_intent import logistics_query_order_id
 from app.agent.model_client import request_model, stream_model
 from app.agent.prompts import PENDING_QUESTION_PROMPT
 from app.agent.scope import SCOPE_REFUSAL, off_topic_reason
@@ -393,7 +395,8 @@ def _emit_answer(messages: list, answer: str, *, stream: bool):
 
 
 def _automatic_tool(
-    call_tool, name: str, args: dict, budget: ExecutionBudget, trace_id: str, **context,
+    call_tool, name: str, args: dict, budget: ExecutionBudget, trace_id: str,
+    *, messages: list | None = None, **context,
 ) -> dict:
     expired = budget.expired()
     if expired or not budget.has_tool_quota():
@@ -402,9 +405,40 @@ def _automatic_tool(
         answer = TIME_BUDGET_ANSWER if error == "duration" else TOOL_BUDGET_ANSWER
         return {"ok": False, "answer": answer}
     budget.consume_tool()
-    function = SimpleNamespace(name=name, arguments=json.dumps(args, ensure_ascii=False))
-    call = SimpleNamespace(function=function)
-    return call_tool(call, **context)
+    function = {"name": name, "arguments": json.dumps(args, ensure_ascii=False)}
+    call = SimpleNamespace(function=SimpleNamespace(**function))
+    result = call_tool(call, **context)
+    if messages is not None:
+        call_id = f"call_{uuid4().hex}"
+        messages.extend([
+            {"role": "assistant", "tool_calls": [{"id": call_id, "type": "function", "function": function}]},
+            {"role": "tool", "tool_call_id": call_id, "content": json.dumps(result, ensure_ascii=False)},
+        ])
+    return result
+
+
+def _logistics_answer(result: dict, order_id: str, state: ConversationState) -> str:
+    failure = "本次未能确认物流信息，请稍后重试。"
+    if result.get("ok") is not True:
+        if result.get("error") == "ORDER_NOT_FOUND":
+            return "未找到可查询的订单。"
+        return failure
+    if result.get("order_id") != order_id or "logistics" not in result:
+        return failure
+
+    state.last_queried_order_id = order_id
+    logistics = result["logistics"]
+    if logistics is None:
+        return f"订单 {order_id} 暂无物流记录。"
+
+    shipment = (
+        f"订单 {order_id} 的模拟物流数据\n"
+        f"承运商：{logistics['carrier']}\n运单号：{logistics['tracking_number']}"
+    )
+    if not logistics["events"]:
+        return f"{shipment}\n暂无轨迹。"
+    latest = logistics["events"][-1]
+    return f"{shipment}\n最新轨迹：{latest['occurred_at']} {latest['description']}"
 
 
 def _cancel_target(call_tool, lookup: dict, order_id: str, budget: ExecutionBudget, trace_id: str) -> str:
@@ -547,6 +581,14 @@ def _execute(
         )
         yield from _emit_answer(messages, SCOPE_REFUSAL, stream=stream)
         return SCOPE_REFUSAL
+
+    if not pending_question and (order_id := logistics_query_order_id(user_message)):
+        result = _automatic_tool(
+            call_tool, "get_logistics", {"order_id": order_id}, budget, trace_id, messages=messages,
+        )
+        answer = _logistics_answer(result, order_id, state)
+        yield from _emit_answer(messages, answer, stream=stream)
+        return answer
 
     amount_cents = None if pending_question else cancel_amount_cents(user_message)
     if amount_cents is not None:

@@ -327,6 +327,7 @@ def execute_tool(
         "tool.call",
         run_id=trace_id,
         tool=name,
+        source="runtime" if allowed_tools is None else "model",
         ok=result.get("ok") is True,
         status="ok" if result.get("ok") is True else "error",
         error=result.get("error"),

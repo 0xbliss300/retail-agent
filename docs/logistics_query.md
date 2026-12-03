@@ -1,7 +1,7 @@
 # 查询本人订单物流
 
-对应 README 第 4 节的 `get_logistics`：用户提供订单号，系统校验订单归属，
-返回承运商、运单号和按时间从早到晚排列的轨迹。当前只查询本地模拟物流，不对接真实快递公司。
+在普通会话中，用户明确指定一笔订单并查询物流时，Harness 直接调用 `get_logistics`。
+工具校验订单归属并返回按时间排列的本地模拟轨迹，答复展示承运商、运单号和最新一条轨迹。
 
 ## 运行与体验
 
@@ -23,15 +23,15 @@ ORD-1001 有物流吗？
 
 按默认模拟数据，预期分别为：
 
-1. 返回模拟速递、运单号 `MOCK2002001`，以及揽收、到达分拨中心、正在派送三条轨迹。
+1. 返回模拟速递、运单号 `MOCK2002001`、最新轨迹「模拟：快递正在派送」及对应时间。
 2. 订单属于当前模拟用户，但暂无物流记录。
-3. 当前模拟用户 `USER-001` 无法访问该订单，返回未找到可访问订单；不泄露其他用户的物流。
+3. 当前模拟用户 `USER-001` 无法访问该订单，收到「未找到可查询的订单」。
 4. 默认种子数据中，实付 89 元对应 `ORD-2002`，返回 `MOCK2002001` 和模拟轨迹。
 
-承运商、运单号和轨迹均为模拟数据。轨迹时间以带时区的 UTC ISO 文本存储；
-模型不可根据日期自行推断已签收或预计送达时间。
+承运商、运单号和轨迹均为模拟数据。轨迹时间以工具返回的 UTC ISO 文本展示。
 如果已有订单或物流被手动修改，以当前数据库为准；初始化不会重置这些记录。
 已有待确认操作恢复后仍等待确认/拒绝；想体验物流查询时可选择新对话。
+CLI 和 HTTP 入口仍需现有模型配置来创建客户端。明确物流查询命中后，本轮外部模型请求次数为 0。
 
 ### 按金额定位订单
 
@@ -52,12 +52,12 @@ python -m eval.run_eval --llm --case llm_vague_logistics_no_match
 ## 新增代码的作用
 
 ```text
-聊天请求 → 模型提出 get_logistics(order_id)
+明确物流请求 → Harness 从用户原话提取订单号并调用 get_logistics
          → ToolExecutor 校验参数并注入当前用户
          → Tools 转发到 Service
          → Service 检查订单归属
          → Repository 查询 SQLite 物流和轨迹
-         → 工具结果返回模型，模型组织回复
+         → Harness 保存配对的工具调用与结果，核对订单号并生成答复
 ```
 
 | 文件 | 职责 |
@@ -69,6 +69,8 @@ python -m eval.run_eval --llm --case llm_vague_logistics_no_match
 | `app/business/service.py` | 区分订单不可访问与本人订单暂无物流记录。 |
 | `app/business/tools.py` | 声明模型工具契约，参数只有 order_id，并转发 Service。 |
 | `app/harness/tool_executor.py` | 拒绝非法参数和额外身份字段，从可信上下文注入 user_id。 |
+| `app/agent/logistics_intent.py` | 匹配单笔订单的明确物流句式。 |
+| `app/harness/runtime.py` | 复用工具预算执行查询，根据同一订单的工具结果生成普通和流式答复。 |
 | `app/agent/prompts.py` | 指导模型选择物流工具、追问订单号、说明模拟来源并按真实查询结果回答。 |
 | `tests/test_logistics.py` | 验证旧库迁移、数据保留、重复加载、授权、约束、边界、零写入及聊天入口。 |
 
@@ -96,13 +98,11 @@ python -m eval.run_eval --llm --case llm_vague_logistics_no_match
 ## 数据与测试验收
 
 ```powershell
-conda run -n retail-agent python -m pytest tests/test_logistics.py
-conda run -n retail-agent python -m pytest
+conda run -n retail-agent python -m pytest tests/test_logistics.py tests/test_streaming.py
 ```
 
-物流测试共 24 个，接入时全量测试为 121 passed, 4 subtests passed；后续功能会增加全量用例数。
-测试仅替换联网模型响应，迁移、Service、Repository、工具执行与 SQLite 均真实执行。
-离线测试证明执行链路，不代表真实模型已通过所有物流意图和回答质量验收。
+测试让模型在被调用时立即报错，并通过真实工具和 SQLite 验证查询结果、订单归属和历史保存。
+工具超时、异常或返回的订单号不一致时，答复统一说明本次未能确认物流信息。
 
 重复运行初始化不重复追加模拟轨迹，也不覆盖已有订单、退款、确认、聊天历史和物流修改。
 物流工具自身不写数据库；从聊天入口查询后保存聊天历史是既有行为。
