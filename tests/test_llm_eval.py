@@ -6,11 +6,14 @@ import sys
 import pytest
 from openai.types.chat import ChatCompletionMessage
 
+from app.harness.conversation import new_conversation, send_message
 from eval import run_eval
+from eval.fixtures import FIXED_NOW, isolated_database, seed_order
 from eval.harness import ScriptedClient
 from eval.llm_case_schema import load_llm_case
 from eval.llm_harness import run_llm_case
 from eval.metrics import build_multi_case_summary, build_run_summary
+from eval.oracle import count_write_rows
 
 
 def tool_call_message(name: str, arguments: dict, call_id: str) -> ChatCompletionMessage:
@@ -242,6 +245,64 @@ def test_amount_lookup_rejects_wrong_order_and_eval_detects_it(tmp_path, monkeyp
     assert calls[-1]["error"] == "ORDER_SELECTION_MISMATCH"
     checks = {check["name"]: check["ok"] for check in result["checks"]}
     assert checks["trace.tool_call.2.get_logistics"] is False
+
+
+@pytest.mark.parametrize("question_template", [
+    "{order_id} 可以申请退款吗？",
+    "订单 `{order_id}` 能不能退款？",
+    "{order_id} 还能申请退款吗？",
+    "查一下 {order_id} 能不能退款",
+    "帮我查一下 {order_id} 能不能退款",
+])
+def test_refund_eligibility_blocks_preparation_until_user_asks_to_apply(
+    tmp_path, monkeypatch, question_template,
+):
+    monkeypatch.setenv("LLM_MODEL", "fake-model")
+    case = load_llm_case("llm_refund_regression_eligibility_then_apply")
+    order_id = case.order["order_id"]
+    refund_args = {"order_id": order_id, "reason": "商品少了一件"}
+    client = ScriptedClient([
+        tool_call_message("prepare_refund_confirmation", refund_args, "call_unauthorized"),
+        tool_call_message("check_refund_eligibility", {"order_id": order_id}, "call_eligibility"),
+        ChatCompletionMessage(role="assistant", content="这笔订单可以申请退款。"),
+        tool_call_message("prepare_refund_confirmation", refund_args, "call_authorized"),
+    ])
+    model_tool_lists = []
+    create = client.create
+
+    def record_tools(**kwargs):
+        model_tool_lists.append({tool["function"]["name"] for tool in kwargs["tools"]})
+        return create(**kwargs)
+
+    monkeypatch.setattr(client, "create", record_tools)
+    context = new_conversation(user_id=case.user_id)
+    db_path = tmp_path / "retail.db"
+    with isolated_database(db_path):
+        seed_order(user_id=case.user_id, order=case.order)
+        question = question_template.format(order_id=order_id)
+        application = case.user_messages[1]
+        result = send_message(context=context, message=question, client=client, now=FIXED_NOW)
+
+        rows = count_write_rows(db_path, case)
+        assert rows["confirmations"] == rows["refund_requests"] == 0
+        assert result["pending_action"] is None
+        assert "可以申请退款" in result["reply"]
+        assert model_tool_lists == [{"check_refund_eligibility", "get_policy"}] * 3
+        tool_results = {
+            message["tool_call_id"]: json.loads(message["content"])
+            for message in context["messages"] if message["role"] == "tool"
+        }
+        assert tool_results["call_unauthorized"] == {"ok": False, "error": "TOOL_NOT_ALLOWED"}
+        assert tool_results["call_eligibility"]["eligible"] is True
+
+        result = send_message(context=context, message=application, client=client, now=FIXED_NOW)
+
+        pending = result["pending_action"]
+        assert pending["order_id"] == order_id
+        assert pending["tool"] == "create_refund" and pending["status"] == "pending"
+        assert "prepare_refund_confirmation" in model_tool_lists[-1]
+        rows = count_write_rows(db_path, case)
+        assert rows["confirmations"] == 1 and rows["refund_requests"] == 0
 
 
 def test_run_llm_refund_case_with_fake_client(tmp_path, monkeypatch):

@@ -20,6 +20,7 @@ from app.agent.confirmation_intent import classify_confirmation_intent, confirma
 from app.agent.logistics_intent import logistics_query_order_id
 from app.agent.model_client import request_model, stream_model
 from app.agent.prompts import PENDING_QUESTION_PROMPT
+from app.agent.refund_intent import asks_refund_eligibility
 from app.agent.scope import SCOPE_REFUSAL, off_topic_reason
 from app.business.service import (
     approve_cancel_confirmation,
@@ -53,6 +54,9 @@ from app.observability.tracing import emit_trace, new_run_id
 
 PENDING_QUESTION_TOOL_SCHEMAS = [
     tool for tool in TOOLS if tool["function"]["name"] in PENDING_QUESTION_TOOLS
+]
+REFUND_ELIGIBILITY_TOOL_SCHEMAS = [
+    tool for tool in TOOLS if tool["function"]["name"] in {"check_refund_eligibility", "get_policy"}
 ]
 BASE_MODEL_TOOLS = [tool for tool in TOOLS if tool["function"]["name"] != "cancel_order"]
 CANCEL_TOOL_SCHEMA = next(tool for tool in TOOLS if tool["function"]["name"] == "cancel_order")
@@ -610,9 +614,14 @@ def _execute(
         user_message, previous_user_message,
     )
     cancel_needs_lookup = cancel_requested and requires_cancel_lookup(user_message)
-    exposed_tools = PENDING_QUESTION_TOOL_SCHEMAS if pending_question else BASE_MODEL_TOOLS
-    if cancel_requested and not cancel_needs_lookup:
-        exposed_tools = [*exposed_tools, LOAD_TOOL_SCHEMA]
+    if pending_question:
+        exposed_tools = PENDING_QUESTION_TOOL_SCHEMAS
+    elif asks_refund_eligibility(user_message):
+        exposed_tools = REFUND_ELIGIBILITY_TOOL_SCHEMAS
+    elif cancel_requested and not cancel_needs_lookup:
+        exposed_tools = [*BASE_MODEL_TOOLS, LOAD_TOOL_SCHEMA]
+    else:
+        exposed_tools = BASE_MODEL_TOOLS
     max_context_bytes = int(os.environ.get("AGENT_CONTEXT_MAX_BYTES", MAX_CONTEXT_BYTES))
     buffer_tool_turns = pending_question or cancel_requested
     for step in range(max_steps):
