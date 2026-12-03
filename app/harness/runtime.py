@@ -724,13 +724,18 @@ def _execute(
         order_lookup_answer = None
         cancel_lookup = None
         tool_results = []
-        exhausted = False
+        budget_stop = None
         looking_up_order = not pending_question and any(
             call.function.name == "find_orders_by_amount" for call in message.tool_calls
         )
         looked_up_order = looked_up_order or looking_up_order
         for tool_call in message.tool_calls:
-            if awaiting is not None:
+            if budget_stop is not None or budget.expired():
+                # 超过截止时间后，剩余调用沿用首次触发的预算原因。
+                budget_stop = budget_stop or "duration"
+                error = "TIME_BUDGET_EXCEEDED" if budget_stop == "duration" else "BUDGET_EXCEEDED"
+                result = {"ok": False, "error": error}
+            elif awaiting is not None:
                 # 给每个 tool_call 补齐结果，但不继续执行同一批的后续动作。
                 result = {"ok": False, "error": "AWAITING_CONFIRMATION"}
             elif order_lookup_answer is not None or cancel_lookup is not None:
@@ -743,7 +748,7 @@ def _execute(
             elif not budget.has_tool_quota():
                 # 超预算也要补齐结果，否则消息序列不合法，下一轮直接 400。
                 result = {"ok": False, "error": "BUDGET_EXCEEDED"}
-                exhausted = True
+                budget_stop = "tool_calls"
             else:
                 budget.consume_tool()
                 result = call_tool(
@@ -781,6 +786,20 @@ def _execute(
                 }
             )
 
+        if budget_stop is not None:
+            answer = TIME_BUDGET_ANSWER if budget_stop == "duration" else TOOL_BUDGET_ANSWER
+            if awaiting is not None:
+                answer = f"{answer}\n{_confirmation_answer(awaiting)}"
+            emit_trace(
+                "budget.exceeded",
+                run_id=trace_id,
+                step=step,
+                kind=budget_stop,
+                **budget.snapshot(),
+            )
+            yield from _emit_answer(messages, answer, stream=stream)
+            return answer
+
         if awaiting is not None:
             answer = _confirmation_answer(awaiting)
             yield from _emit_answer(messages, answer, stream=stream)
@@ -794,18 +813,6 @@ def _execute(
         if order_lookup_answer is not None:
             yield from _emit_answer(messages, order_lookup_answer, stream=stream)
             return order_lookup_answer
-
-        if exhausted:
-            answer = TOOL_BUDGET_ANSWER
-            emit_trace(
-                "budget.exceeded",
-                run_id=trace_id,
-                step=step,
-                kind="tool_calls",
-                **budget.snapshot(),
-            )
-            yield from _emit_answer(messages, answer, stream=stream)
-            return answer
 
         if pending_question and all(
             result.get("error") == PENDING_TOOL_NOT_ALLOWED for result in tool_results

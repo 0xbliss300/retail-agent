@@ -11,7 +11,7 @@
 | 上限 | 默认值 | 触发后 |
 |---|---|---|
 | 工具调用总数 | 8 | 超出的工具调用不执行，补一条 `BUDGET_EXCEEDED` 结果 |
-| 总耗时 | 30 秒 | 不再发起新的模型调用，直接返回超时说明 |
+| 派发截止时间 | 30 秒 | 停止发起新的模型或工具调用，每个因超时跳过的工具调用记录 `TIME_BUDGET_EXCEEDED` |
 
 `max_steps` 仍然生效，三者是并列的三道闸。
 
@@ -19,10 +19,10 @@
 
 超限时**不抛异常**，而是走一条确定性路径：
 
-1. 已执行的工具保持执行结果，不回滚；
-2. 超出配额的每个 `tool_call` 都补一条 `{"ok": false, "error": "BUDGET_EXCEEDED"}`；
-3. 返回固定说明，明确告知「已执行的变更不会回滚，请先查询状态」；
-4. 写一条 `budget.exceeded` Trace 事件，含 `kind`、`step`、已用量与上限。
+1. 在工具批次中逐个检查截止时间，保留已执行工具的原始结果。
+2. 每个跳过的 `tool_call` 都补一条结果，并沿用该批次首次触发的预算原因。时间超限为 `TIME_BUDGET_EXCEEDED`，次数超限为 `BUDGET_EXCEEDED`。
+3. 补齐结果后直接结束本轮。时间超限时说明剩余操作未启动，并显示本轮已生成的确认信息。
+4. 写一条 `budget.exceeded` Trace 事件，包含拦截原因、执行步数、已用量与上限。
 
 ## 为什么必须补结果
 
@@ -53,7 +53,7 @@ run_agent(message, user_id, messages, client, budget=budget)
 ## 运行与验收
 
 ```powershell
-conda run -n retail-agent python -m pytest tests/test_execution_budget.py -q
+conda run -n retail-agent python -m pytest tests/test_execution_budget.py tests/test_tool_recovery.py
 ```
 
 覆盖的检查：
@@ -62,11 +62,12 @@ conda run -n retail-agent python -m pytest tests/test_execution_budget.py -q
 - 每个 `tool_call` 都有对应的 `tool` 消息（配对完整）；
 - 额度足够时全部执行；
 - 注入时钟使耗时超限后，**模型完全不会被调用**；
+- 模型在截止后返回时，整批工具都被跳过。首个工具跨过截止时间时，其结果保留，批次中其余工具被跳过；
 - `budget.exceeded` 事件字段正确；
 - 流式路径行为一致。
 
 ## 当前限制
 
-- 耗时只按单调时钟统计整轮，不区分「模型慢」还是「工具慢」，也不做单次工具的超时叠加。
+- 耗时按单调时钟统计整轮。已启动的工具沿用工具执行器自己的超时和重试机制。
 - 超限后不自动回滚已执行的写操作；改为提示用户查询状态，这与「写入只在确认后发生」的既有约定一致。
 - 预算按单轮重置，不跨轮累计；跨会话的成本控制不在此范围。

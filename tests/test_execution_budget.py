@@ -11,7 +11,9 @@ from app.harness.budget import (
     TOOL_BUDGET_ANSWER,
     ExecutionBudget,
 )
+from app.harness.confirmation import load_active_confirmation
 from app.harness.runtime import create_messages, run_agent, stream_agent
+from app.harness.tool_executor import execute_tool
 from app.storage import database
 
 NOW = datetime(2026, 11, 3, 10, 0, tzinfo=UTC)
@@ -202,3 +204,111 @@ def test_stream_elapsed_budget_skips_model_call(order_database, monkeypatch):
     )
 
     assert events == [{"event": "token", "data": {"text": TIME_BUDGET_ANSWER}}]
+
+
+@pytest.mark.parametrize("stream", [False, True], ids=["sync", "stream"])
+@pytest.mark.parametrize("scenario,dispatch_count", [
+    ("late_model", 0),
+    ("late_tool", 1),
+    ("within_budget", 2),
+])
+def test_duration_deadline_applies_to_each_dispatch(
+    order_database, monkeypatch, tmp_path, stream, scenario, dispatch_count,
+):
+    trace_path = tmp_path / "trace.jsonl"
+    monkeypatch.setenv("TRACE_ENABLED", "true")
+    monkeypatch.setenv("TRACE_PATH", str(trace_path))
+    clock = FakeClock()
+    budget = ExecutionBudget(clock=clock)
+    model_replies = iter([multi_call(2), ChatCompletionMessage(role="assistant", content="查询完成。")])
+
+    def fake_model(*args):
+        if scenario == "late_model":
+            clock.value = 31
+        return next(model_replies)
+
+    def fake_stream(*args):
+        yield "message", fake_model(*args)
+
+    executed = {}
+
+    def record_tool(call, **kwargs):
+        result = execute_tool(call, **kwargs)
+        executed[call.id] = result
+        if scenario == "late_tool":
+            clock.value = 31
+        return result
+
+    monkeypatch.setattr("app.harness.runtime.request_model", fake_model)
+    monkeypatch.setattr("app.harness.runtime.stream_model", fake_stream)
+    monkeypatch.setattr("app.harness.runtime.execute_tool", record_tool)
+    messages = create_messages("测试")
+    args = ("查订单", "USER-B", messages, None)
+    if stream:
+        events = list(stream_agent(*args, now=NOW, budget=budget))
+        answer = "".join(event["data"]["text"] for event in events if event["event"] == "token")
+    else:
+        answer = run_agent(*args, now=NOW, budget=budget)
+
+    assert len(executed) == budget.tool_calls == dispatch_count
+    assert messages[-1] == {"role": "assistant", "content": answer}
+    declared = [call["id"] for call in messages[2]["tool_calls"]]
+    tool_messages = [message for message in messages if message["role"] == "tool"]
+    assert [message["tool_call_id"] for message in tool_messages] == declared
+    assert all(result["ok"] for result in executed.values())
+    skipped = {"ok": False, "error": "TIME_BUDGET_EXCEEDED"}
+    assert [json.loads(message["content"]) for message in tool_messages] == [
+        executed.get(call_id, skipped) for call_id in declared
+    ]
+
+    trace = [json.loads(line) for line in trace_path.read_text(encoding="utf-8").splitlines()]
+    exceeded = [event for event in trace if event["event"] == "budget.exceeded"]
+    model_starts = [event for event in trace if event["event"] == "model.start"]
+    if scenario == "within_budget":
+        assert answer == "查询完成。"
+        assert len(model_starts) == 2 and exceeded == []
+    else:
+        assert answer == TIME_BUDGET_ANSWER
+        assert len(model_starts) == 1
+        event, = exceeded
+        assert event["kind"] == "duration" and event["tool_calls"] == dispatch_count
+
+
+def test_duration_deadline_preserves_prepared_confirmation(order_database, monkeypatch):
+    conn = database.get_connection()
+    try:
+        with conn:
+            conn.execute(
+                "UPDATE orders SET status = 'shipped', shipped_at = ? WHERE order_id = 'ORD-B1'",
+                (NOW.isoformat(),),
+            )
+    finally:
+        conn.close()
+
+    response = multi_call(2).model_dump(exclude_none=True)
+    response["tool_calls"][0]["function"] = {
+        "name": "prepare_refund_confirmation",
+        "arguments": json.dumps({"order_id": "ORD-B1", "reason": "商品少了一件"}, ensure_ascii=False),
+    }
+    install_model(monkeypatch, ChatCompletionMessage.model_validate(response))
+    clock = FakeClock()
+    budget = ExecutionBudget(clock=clock)
+
+    def finish_after_deadline(call, **kwargs):
+        result = execute_tool(call, **kwargs)
+        clock.value = 31
+        return result
+
+    monkeypatch.setattr("app.harness.runtime.execute_tool", finish_after_deadline)
+    messages = create_messages("测试")
+    scope = {"user_id": "USER-B", "session_id": "sess_budget", "thread_id": "thread_budget", "now": NOW}
+    answer = run_agent("帮我申请退款，商品少了一件", messages=messages, client=None, budget=budget, **scope)
+
+    pending = load_active_confirmation(**scope)
+    assert pending is not None and pending["status"] == "pending"
+    assert TIME_BUDGET_ANSWER in answer and pending["confirmation_id"] in answer
+    prepared, skipped = [json.loads(message["content"]) for message in messages if message["role"] == "tool"]
+    assert prepared["status"] == "awaiting_confirmation"
+    assert prepared["confirmation_id"] == pending["confirmation_id"]
+    assert skipped == {"ok": False, "error": "TIME_BUDGET_EXCEEDED"}
+    assert budget.tool_calls == 1
