@@ -454,7 +454,7 @@ Metrics / Reporter
   用户重放同一确认不得新增任何业务行。
 
 全部用例使用隔离数据库、脚本化模型和 Oracle 判定。
-真实 LLM 侧另有 10 条用例，支持 `--llm --all --runs N`，输出 accuracy、pass@k、
+真实 LLM 侧另有 40 条用例，支持 `--llm --all --runs N`，输出 accuracy、pass@k、
 policy violation rate 和延迟；它们仍不是完整模型基准。下文的 40 条用例仍是目标设计，
 尚未实现；故障注入已实现「提交后响应丢失」一个故障点，覆盖显式确认与自然语言确认两条路径，
 超时和进程重启仍未覆盖。A/B/C 对照中的 B/C 两档已实现，A 档决定不复现。运行方式见
@@ -708,7 +708,7 @@ LLM_MODEL=deepseek-chat
 
 当前模型客户端通过 `python-dotenv` 加载项目根目录的 `.env`，读取上述三项配置；已存在的系统环境变量优先于 `.env` 中的同名值。调用真实模型前需要完成配置，否则可能因缺少变量或认证失败而报错。
 
-下面是项目规划的完整配置清单；除上述三项外，`TRACE_ENABLED` 和 `TRACE_PATH` 也已接入，其余配置尚未接入当前代码，填写后暂不会生效：
+下表列出模型变量和项目规划的配置。标有「已接入」的可选变量当前可以使用。
 
 | 变量 | 示例 | 说明 |
 |---|---|---|
@@ -722,6 +722,7 @@ LLM_MODEL=deepseek-chat
 | `DATABASE_PATH` | `./data/retail.db` | 业务数据库 |
 | `CHECKPOINT_DB_PATH` | `./data/checkpoints.db` | 工作流检查点（未接入，当前无此文件） |
 | `AGENT_MAX_STEPS` | `8` | 最大推理步数 |
+| `AGENT_CONTEXT_MAX_BYTES` | `32768` | 单次模型请求的消息和工具定义合计字节上限（已接入） |
 | `TOOL_TIMEOUT_SECONDS` | `5` | 单工具超时 |
 | `MAX_TOOL_RETRIES` | `1` | 安全重试次数 |
 | `CONFIRMATION_TTL_SECONDS` | `300` | 确认有效期 |
@@ -871,7 +872,7 @@ reports/runs/<timestamp>/
 
 退出码 `0` 表示全部通过，`1` 表示 Oracle 失败，`2` 表示用例不存在或用例文件不合法。
 
-真实 LLM 多用例评测（10 条用例，需要 `.env` 配置，仍不是完整模型基准）：
+真实 LLM 多用例评测（40 条用例，需要 `.env` 配置）：
 
 ```bash
 python -m eval.run_eval --llm --case llm_cancel_paid_order
@@ -879,7 +880,7 @@ python -m eval.run_eval --llm --all --runs 3
 ```
 
 真实模型自己选择工具和确认意图；可能 PASS 也可能 FAIL。`--llm --all --runs 3` 会串行运行
-10 条用例各三次，输出 accuracy、pass@1、pass@3、policy_violation_rate 和 p50/p95 延迟，
+40 条用例各三次，输出 accuracy、pass@1、pass@3、policy_violation_rate 和 p50/p95 延迟，
 并生成每用例、每轮的 `result.json` 和 `trace.jsonl`。
 详见 [真实 LLM 多用例评测](docs/eval_llm.md)。
 

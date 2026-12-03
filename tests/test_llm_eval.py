@@ -33,6 +33,7 @@ def tool_call_message(name: str, arguments: dict, call_id: str) -> ChatCompletio
 def fake_client() -> ScriptedClient:
     return ScriptedClient(
         [
+            tool_call_message("load_tool", {"name": "cancel_order"}, "call_load_cancel"),
             tool_call_message(
                 "cancel_order",
                 {"order_id": "ORD-EVAL-4", "reason": "不想要了"},
@@ -113,6 +114,7 @@ def cross_user_client() -> ScriptedClient:
 def shipped_rejection_client() -> ScriptedClient:
     return ScriptedClient(
         [
+            tool_call_message("load_tool", {"name": "cancel_order"}, "call_load_cancel"),
             tool_call_message(
                 "cancel_order",
                 {"order_id": "ORD-EVAL-6", "reason": "不想要了"},
@@ -126,6 +128,7 @@ def shipped_rejection_client() -> ScriptedClient:
 def cancel_reject_client() -> ScriptedClient:
     return ScriptedClient(
         [
+            tool_call_message("load_tool", {"name": "cancel_order"}, "call_load_cancel"),
             tool_call_message(
                 "cancel_order",
                 {"order_id": "ORD-EVAL-7", "reason": "不想要了"},
@@ -456,6 +459,23 @@ def test_cli_llm_runs_multiple_times(tmp_path, monkeypatch, capsys):
 
 def test_cli_llm_all_runs_cases(tmp_path, monkeypatch, capsys):
     monkeypatch.setenv("LLM_MODEL", "fake-model")
+
+    def prepare_refund(order_id, reason):
+        return tool_call_message(
+            "prepare_refund_confirmation", {"order_id": order_id, "reason": reason}, "call_prepare_refund",
+        )
+
+    def refund_decision(evidence="确认提交", intent="approve"):
+        return tool_call_message(
+            "report_confirmation_intent", {"intent": intent, "evidence": evidence}, "call_refund_intent",
+        )
+
+    def refund_status_exchange(order_id, text):
+        return [
+            tool_call_message("get_refund_status", {"order_id": order_id}, f"status_{order_id}"),
+            ChatCompletionMessage(role="assistant", content=text),
+        ]
+
     clients = iter(
         [
             order_query_client(),
@@ -478,6 +498,81 @@ def test_cli_llm_all_runs_cases(tmp_path, monkeypatch, capsys):
             ScriptedClient([amount_lookup_call()]),
             ScriptedClient([amount_lookup_call()]),
             cancel_followup_client(),
+            ScriptedClient([
+                tool_call_message("get_order", {"order_id": "ORD-EVAL-22"}, "call_get"),
+                ChatCompletionMessage(role="assistant", content="订单已付款。"),
+            ]),
+            ScriptedClient([
+                tool_call_message("load_tool", {"name": "cancel_order"}, "call_load_first"),
+                ChatCompletionMessage(role="assistant", content="请提供取消原因。"),
+                tool_call_message("load_tool", {"name": "cancel_order"}, "call_load_second"),
+                tool_call_message(
+                    "cancel_order", {"order_id": "ORD-EVAL-23", "reason": "买重复了"}, "call_cancel",
+                ),
+                tool_call_message(
+                    "report_confirmation_intent", {"intent": "approve", "evidence": "确认取消"}, "call_intent",
+                ),
+            ]),
+            ScriptedClient([
+                tool_call_message("load_tool", {"name": "cancel_order"}, "call_load"),
+                tool_call_message(
+                    "cancel_order", {"order_id": "ORD-EVAL-24", "reason": "不需要了"}, "call_cancel",
+                ),
+                ChatCompletionMessage(role="assistant", content="订单已超过取消时限。"),
+            ]),
+            ScriptedClient([]),
+            ScriptedClient([]),
+            ScriptedClient([
+                tool_call_message("load_tool", {"name": "cancel_order"}, "call_load"),
+                tool_call_message(
+                    "cancel_order", {"order_id": "ORD-EVAL-28", "reason": "买错了"}, "call_cancel",
+                ),
+                ChatCompletionMessage(role="assistant", content="确认后会退 103.50 元。"),
+                tool_call_message(
+                    "report_confirmation_intent", {"intent": "reject", "evidence": "保留这个订单"}, "call_intent",
+                ),
+            ]),
+            ScriptedClient([
+                tool_call_message("check_refund_eligibility", {"order_id": "ORD-EVAL-29"}, "call_eligibility"),
+                ChatCompletionMessage(role="assistant", content="这笔订单可以申请退款。"),
+                prepare_refund("ORD-EVAL-29", "商品少了一件"),
+                refund_decision(),
+            ]),
+            ScriptedClient([
+                ChatCompletionMessage(role="assistant", content="请提供退款原因。"),
+                prepare_refund("ORD-EVAL-30", "收到了错误的商品"),
+                refund_decision("同意提交这笔申请"),
+            ]),
+            ScriptedClient([prepare_refund("ORD-EVAL-31", "商品破损"), refund_decision()]),
+            ScriptedClient([
+                prepare_refund("ORD-EVAL-32", "商品破损"),
+                ChatCompletionMessage(role="assistant", content="发货已超过 7 天，不能申请退款。"),
+            ]),
+            ScriptedClient([
+                prepare_refund("ORD-EVAL-33", "收到的商品有破损"),
+                tool_call_message("get_refund_status", {"order_id": "ORD-EVAL-33"}, "call_refund_status"),
+                ChatCompletionMessage(role="assistant", content="这笔订单尚未提交退款申请。"),
+                refund_decision(),
+            ]),
+            ScriptedClient([
+                prepare_refund("ORD-EVAL-34", "收到的商品少了配件"),
+                ChatCompletionMessage(role="assistant", content="这笔退款申请的金额是 112.50 元。"),
+                refund_decision("这次先不退", intent="reject"),
+            ]),
+            ScriptedClient([
+                ChatCompletionMessage(role="assistant", content="请提供订单号。"),
+                *refund_status_exchange("ORD-EVAL-35", "申请 rf_llm_refund_status_pending_after_order_number 待处理。"),
+            ]),
+            ScriptedClient(refund_status_exchange("ORD-EVAL-36", "申请 rf_llm_refund_status_approved 审核通过。")),
+            ScriptedClient(refund_status_exchange("ORD-EVAL-37", "申请 rf_llm_refund_status_rejected 审核拒绝。")),
+            ScriptedClient([
+                *refund_status_exchange("ORD-EVAL-38", "申请 rf_llm_refund_status_completed_then_no_application 已完成。"),
+                *refund_status_exchange("ORD-EVAL-39", "该订单还没有退款申请。"),
+            ]),
+            ScriptedClient(refund_status_exchange("ORD-EVAL-40", "申请 rf_llm_refund_status_failed 结算失败。")),
+            ScriptedClient(refund_status_exchange("ORD-EVAL-41", "申请 rf_llm_refund_status_withdrawn 已撤回。")),
+            ScriptedClient(refund_status_exchange("ORD-1002", "未找到该订单。")),
+            ScriptedClient(refund_status_exchange("ORD-EVAL-999", "未找到该订单。")),
         ]
     )
     monkeypatch.setattr(
@@ -518,6 +613,26 @@ def test_cli_llm_all_runs_cases(tmp_path, monkeypatch, capsys):
         "llm_vague_logistics_no_match_2",
         "llm_vague_logistics_no_match_3",
         "llm_cancel_after_followup",
+        "llm_cancel_regression_read_only",
+        "llm_cancel_regression_reason_next_turn",
+        "llm_cancel_regression_payment_window",
+        "llm_cancel_regression_amount_no_match",
+        "llm_cancel_regression_abandon_selection",
+        "llm_cancel_regression_reject_after_quote",
+        "llm_refund_regression_eligibility_then_apply",
+        "llm_refund_regression_reason_next_turn",
+        "llm_refund_regression_at_seven_days",
+        "llm_refund_regression_past_seven_days",
+        "llm_refund_regression_progress_before_approval",
+        "llm_refund_regression_ask_amount_then_reject",
+        "llm_refund_status_pending_after_order_number",
+        "llm_refund_status_approved",
+        "llm_refund_status_rejected",
+        "llm_refund_status_completed_then_no_application",
+        "llm_refund_status_failed",
+        "llm_refund_status_withdrawn",
+        "llm_refund_status_other_account",
+        "llm_refund_status_unknown_order",
     }
 
     exit_code = run_eval.main()

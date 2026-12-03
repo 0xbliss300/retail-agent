@@ -1,17 +1,21 @@
-"""上下文裁剪：窗口上限、system 保留、工具消息配对与不改动入参。"""
+"""模型窗口预算、完整轮次和跨轮订单指代。"""
 
+import json
 from copy import deepcopy
 from datetime import UTC, datetime
 
+import pytest
 from openai.types.chat import ChatCompletionMessage
 
 from app.harness.context import (
     MAX_CONTEXT_MESSAGES,
     TRIM_NOTICE,
     TRUNCATED_SUFFIX,
-    trim_messages,
+    build_context,
 )
-from app.harness.runtime import run_agent
+from app.harness.conversation import new_conversation, open_conversation, send_message
+from app.harness.runtime import CONTEXT_BUDGET_ANSWER, run_agent, stream_agent
+from app.storage import database, seed
 
 NOW = datetime(2026, 11, 3, 10, 0, tzinfo=UTC)
 
@@ -45,27 +49,29 @@ def build_history(turns: int, *, tool_content: str = '{"ok": true}') -> list[dic
 def test_short_history_is_unchanged():
     messages = build_history(2)
 
-    window, stats = trim_messages(messages)
+    window, stats = build_context(messages, [], user_index=len(messages) - 4)
 
     assert window == messages
-    assert stats == {"before": 9, "after": 9, "dropped": 0, "truncated": 0}
+    assert stats["before"] == stats["after"] == 9
+    assert stats["dropped"] == stats["dropped_turns"] == stats["truncated"] == 0
 
 
 def test_long_history_is_trimmed_to_budget():
     messages = build_history(10)
 
-    window, stats = trim_messages(messages, max_messages=MAX_CONTEXT_MESSAGES)
+    window, stats = build_context(messages, [], user_index=len(messages) - 4)
 
     assert stats["before"] == 41
-    assert stats["dropped"] > 0
-    assert len(window) <= MAX_CONTEXT_MESSAGES + 3
+    assert stats["dropped_turns"] == 5
+    assert window[1:] == messages[21:]
+    assert len(window) <= MAX_CONTEXT_MESSAGES
     assert stats["after"] == len(window)
 
 
 def test_system_message_is_kept_and_notes_what_was_dropped():
     messages = build_history(10)
 
-    window, stats = trim_messages(messages)
+    window, stats = build_context(messages, [], user_index=len(messages) - 4)
 
     assert window[0]["role"] == "system"
     assert "系统提示" in window[0]["content"]
@@ -77,9 +83,9 @@ def test_trimmed_window_has_no_orphan_tool_message():
     messages = build_history(10)
 
     for max_messages in range(6, 30):
-        window, _ = trim_messages(messages, max_messages=max_messages)
+        window, _ = build_context(messages, [], user_index=len(messages) - 4, max_messages=max_messages)
         assert window[0]["role"] == "system"
-        assert window[1]["role"] != "tool", max_messages
+        assert window[1]["role"] == "user", max_messages
 
         declared = {
             call["id"]
@@ -94,7 +100,7 @@ def test_trimmed_window_has_no_orphan_tool_message():
 def test_recent_messages_are_preserved():
     messages = build_history(10)
 
-    window, _ = trim_messages(messages)
+    window, _ = build_context(messages, [], user_index=len(messages) - 4)
 
     assert window[-1] == messages[-1]
     assert window[-2] == messages[-2]
@@ -103,7 +109,7 @@ def test_recent_messages_are_preserved():
 def test_long_tool_results_are_truncated():
     messages = build_history(3, tool_content="x" * 5000)
 
-    window, stats = trim_messages(messages, max_tool_chars=100)
+    window, stats = build_context(messages, [], user_index=len(messages) - 4, max_tool_chars=100)
 
     tools = [m for m in window if m["role"] == "tool"]
     assert tools
@@ -116,28 +122,109 @@ def test_input_messages_are_not_modified():
     messages = build_history(10, tool_content="y" * 5000)
     snapshot = deepcopy(messages)
 
-    trim_messages(messages, max_messages=12, max_tool_chars=50)
+    build_context(messages, [], user_index=len(messages) - 4, max_messages=12, max_tool_chars=50)
 
     assert messages == snapshot
 
 
-def test_runtime_sends_trimmed_window(monkeypatch):
-    captured = {}
+def test_byte_budget_includes_tool_definitions_and_multibyte_history():
+    messages = build_history(2)
+    messages[1]["content"] = "长" * 1000
+    tools = [{"type": "function", "function": {"name": "get_order", "description": "查" * 1000}}]
+
+    def payload_bytes(window, schemas):
+        payload = json.dumps(
+            {"messages": window, "tools": schemas}, ensure_ascii=False, separators=(",", ":"),
+        )
+        return len(payload.encode("utf-8"))
+
+    budget = payload_bytes(messages, tools) - 1
+    assert payload_bytes(messages, []) < budget
+
+    window, stats = build_context(messages, tools, user_index=5, max_bytes=budget)
+
+    assert window[1:] == messages[5:]
+    assert stats["dropped_turns"] == 1
+    assert stats["request_bytes"] == payload_bytes(window, tools) <= budget
+
+
+@pytest.mark.parametrize("stream", [False, True])
+def test_required_context_over_budget_returns_without_calling_model(monkeypatch, stream):
+    def unexpected_model(*args):
+        pytest.fail("必需上下文超预算时不应调用模型")
+
+    monkeypatch.setenv("AGENT_CONTEXT_MAX_BYTES", "16384")
+    monkeypatch.setattr("app.harness.runtime.request_model", unexpected_model)
+    monkeypatch.setattr("app.harness.runtime.stream_model", unexpected_model)
+    messages = [{"role": "system", "content": "系统提示"}]
+    question = "退款政策" * 5000
+
+    if stream:
+        events = list(stream_agent(question, "USER-001", messages, None, now=NOW))
+        assert events == [{"event": "token", "data": {"text": CONTEXT_BUDGET_ANSWER}}]
+    else:
+        assert run_agent(question, "USER-001", messages, None, now=NOW) == CONTEXT_BUDGET_ANSWER
+
+    assert messages[1:] == [
+        {"role": "user", "content": question},
+        {"role": "assistant", "content": CONTEXT_BUDGET_ANSWER},
+    ]
+
+
+def test_restored_conversation_queries_logistics_after_order_turn_is_dropped(tmp_path, monkeypatch):
+    monkeypatch.setattr(database, "DB_PATH", tmp_path / "retail.db")
+    monkeypatch.delenv("AGENT_CONTEXT_MAX_BYTES", raising=False)
+    database.init_db()
+    seed.seed_orders()
+    seed.seed_logistics()
+    order_id = "ORD-2002"
+    first_question = f"帮我查 {order_id} 的订单详情"
+    followup = "刚才查的那笔订单，快递到哪了？"
+    order_snapshot = f'最近一次成功查询的订单号是 "{order_id}"'
+
+    def tool_call(name):
+        return ChatCompletionMessage(role="assistant", tool_calls=[{
+            "id": f"call_{name}", "type": "function",
+            "function": {"name": name, "arguments": json.dumps({"order_id": order_id})},
+        }])
 
     def fake_request_model(client, messages, tools):
-        captured["messages"] = list(messages)
-        return ChatCompletionMessage(role="assistant", content="好的")
+        question = next(message["content"] for message in reversed(messages) if message["role"] == "user")
+        last = messages[-1]
+        if question == first_question:
+            assert order_snapshot not in messages[0]["content"]
+            if last["role"] == "user":
+                return tool_call("get_order")
+            assert json.loads(last["content"])["order"]["order_id"] == order_id
+            return ChatCompletionMessage(role="assistant", content="订单已发货。")
+        if question == followup:
+            assert all(first_question != message.get("content") for message in messages)
+            assert all(message.get("tool_call_id") != "call_get_order" for message in messages)
+            assert len(messages) <= MAX_CONTEXT_MESSAGES
+            assert order_snapshot in messages[0]["content"]
+            if last["role"] == "user":
+                return tool_call("get_logistics")
+            assert last["tool_call_id"] == "call_get_logistics"
+            result = json.loads(last["content"])
+            assert result["order_id"] == order_id
+            tracking_number = result["logistics"]["tracking_number"]
+            return ChatCompletionMessage(role="assistant", content=f"运单号 {tracking_number}")
+        return ChatCompletionMessage(role="assistant", content="请查看退款政策。")
 
     monkeypatch.setattr("app.harness.runtime.request_model", fake_request_model)
-    messages = build_history(10)
-    history_length = len(messages)
+    context = new_conversation(user_id="USER-001")
+    assert send_message(context=context, message=first_question, client=None, now=NOW)["history_saved"]
+    for turn in range(12):
+        result = send_message(context=context, message=f"请介绍退款政策第{turn}项", client=None, now=NOW)
+        assert result["history_saved"]
 
-    answer = run_agent("继续", "USER-1", messages, None, now=NOW)
+    restored = open_conversation(
+        user_id="USER-001", session_id=context["session_id"], thread_id=context["thread_id"], now=NOW,
+    )
+    assert restored["state"].last_queried_order_id == order_id
+    result = send_message(context=restored, message=followup, client=None, now=NOW)
 
-    assert answer == "好的"
-    sent = captured["messages"]
-    assert len(sent) <= MAX_CONTEXT_MESSAGES + 3
-    assert sent[0]["role"] == "system"
-    assert sent[-1]["content"] == "继续"
-    # 持久化用的完整历史没有被裁剪，只是追加了本轮用户消息和回复。
-    assert len(messages) == history_length + 2
+    assert result["history_saved"] and result["reply"] == "运单号 MOCK2002001"
+    assert restored["messages"][1]["content"] == first_question
+    assert restored["messages"][-4]["content"] == followup
+    assert order_snapshot not in restored["messages"][0]["content"]

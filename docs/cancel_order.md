@@ -2,6 +2,10 @@
 
 对应 README 的 cancel_order。用户提供订单号与取消原因，系统准备并展示保存的摘要；
 只有用户随后明确确认，运行时才调用业务服务，重新检查授权与规则后执行。
+
+按订单号取消时，明确的取消请求会让模型看到 `load_tool`。模型调用 `load_tool` 并指定 `cancel_order` 后，下一次模型调用才获得取消工具。运行时按每次请求实际提供的名单校验调用，名单在下一轮用户发言时重新构建。待确认问答继续使用只读工具子集。
+
+默认 Trace 写入 `data/traces.jsonl`。`model.start.available_tool_count` 记录每次发给模型的工具数量，`tool.loaded` 记录加载成功。按 `run_id` 查看同一轮从首个 `model.start` 到 `confirmation.prepared` 经历了几次调用。
 当前身份、订单和退款流水均为本地模拟数据，不接真实支付或银行，不发生真实资金划转。
 
 ## 支持范围

@@ -91,6 +91,13 @@ def read_database(query, parameters=()):
         conn.close()
 
 
+def cancel_load_call():
+    return {
+        "id": "call_load_cancel", "type": "function",
+        "function": {"name": "load_tool", "arguments": '{"name":"cancel_order"}'},
+    }
+
+
 def test_stream_model_accumulates_content_chunks(monkeypatch):
     monkeypatch.setenv("LLM_MODEL", "test-model")
     client = FakeClient([chunk("你"), chunk("好"), chunk(None)])
@@ -166,6 +173,9 @@ def test_chat_stream_outputs_tokens_and_saves_history(api_client, monkeypatch):
 
 def test_chat_stream_prepares_then_confirms_a_cancel(api_client, monkeypatch):
     def fake_stream(client, messages, tools):
+        if any(tool["function"]["name"] == "load_tool" for tool in tools):
+            yield "message", ChatCompletionMessage(role="assistant", tool_calls=[cancel_load_call()])
+            return
         yield "message", ChatCompletionMessage(
             role="assistant",
             content=None,
@@ -255,8 +265,9 @@ def test_chat_stream_answers_followups_before_deciding(api_client, monkeypatch, 
 
     order_id = "ORD-STREAM-1"
     cancel_call = tool_call("cancel_order", order_id=order_id, reason="不需要了")
+    replies = iter([cancel_load_call(), cancel_call])
     monkeypatch.setattr(
-        "app.harness.runtime.stream_model", lambda *_: stream_reply(calls=[cancel_call]),
+        "app.harness.runtime.stream_model", lambda *_: stream_reply(calls=[next(replies)]),
     )
 
     def send(text, **scope):
@@ -367,13 +378,14 @@ def test_chat_stream_restores_order_clarification_without_switching_confirmation
         }])
 
     fake_turns = iter([
+        ChatCompletionMessage(role="assistant", tool_calls=[cancel_load_call()]),
         model_tool("cancel_order", order_id=pending_id, reason="不需要了"),
         model_tool("get_logistics", order_id=queried_id),
         ChatCompletionMessage(role="assistant", content=f"订单 {queried_id} 的物流已查到。"),
     ])
 
     def fake_stream(client, messages, tools):
-        if messages[-1]["role"] == "tool":
+        if messages[-1].get("tool_call_id") == "call_get_logistics":
             assert json.loads(messages[-1]["content"])["order_id"] == queried_id
         yield "message", next(fake_turns)
 

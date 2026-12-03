@@ -596,7 +596,8 @@ def test_chat_prepares_then_approves_cancel_without_auto_execution(cancel_db, mo
             }
         ],
     )
-    monkeypatch.setattr("app.harness.runtime.request_model", lambda *args: call)
+    replies = iter([cancel_load_reply(), call])
+    monkeypatch.setattr("app.harness.runtime.request_model", lambda *args: next(replies))
     messages = create_messages("离线测试")
     context = {"user_id": "USER-001", "session_id": "chat_cancel", "thread_id": "chat_cancel"}
     answer = run_agent("取消订单，不要了", messages=messages, client=None, now=NOW, **context)
@@ -695,7 +696,10 @@ def test_cli_new_cancel_request_approval_and_snapshot_are_connected(cancel_db, m
     )
 
     def model(client, messages, tools):
-        assert any(tool["function"]["name"] == "cancel_order" for tool in tools)
+        names = {tool["function"]["name"] for tool in tools}
+        if "load_tool" in names:
+            return cancel_load_reply()
+        assert "cancel_order" in names
         return request
 
     monkeypatch.setattr(demo_chat, "datetime", FixedDatetime)
@@ -717,8 +721,15 @@ def test_cli_new_cancel_request_approval_and_snapshot_are_connected(cancel_db, m
         row = conn.execute("SELECT version,messages_json FROM chat_threads").fetchone()
         assert row["version"] == 2
         messages = json.loads(row["messages_json"])
-        tool_result = json.loads(next(m["content"] for m in messages if m["role"] == "tool"))
+        tool_result = json.loads(next(m["content"] for m in messages if m.get("tool_call_id") == "cancel_cli"))
         assert tool_result["tool"] == "cancel_order"
         assert tool_result["status"] == "awaiting_confirmation"
     finally:
         conn.close()
+
+
+def cancel_load_reply():
+    return ChatCompletionMessage(role="assistant", tool_calls=[{
+        "id": "load_cancel", "type": "function",
+        "function": {"name": "load_tool", "arguments": '{"name":"cancel_order"}'},
+    }])

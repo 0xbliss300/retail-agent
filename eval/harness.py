@@ -38,17 +38,17 @@ class ScriptedClient:
         return SimpleNamespace(choices=[SimpleNamespace(message=message)])
 
 
-def _tool_call_message(case: EvalCase) -> ChatCompletionMessage:
+def _tool_call_message(name: str, arguments: dict, call_id: str) -> ChatCompletionMessage:
     return ChatCompletionMessage(
         role="assistant",
         content=None,
         tool_calls=[
             {
-                "id": f"call_{case.case_id}",
+                "id": call_id,
                 "type": "function",
                 "function": {
-                    "name": case.tool_call["name"],
-                    "arguments": json.dumps(case.tool_call["arguments"], ensure_ascii=False),
+                    "name": name,
+                    "arguments": json.dumps(arguments, ensure_ascii=False),
                 },
             }
         ],
@@ -350,7 +350,13 @@ def run_case(case: EvalCase, *, trace_path: Path | None = None) -> dict:
             with isolated_database(db_path):
                 seed_case_order(case)
 
-                responses = [_tool_call_message(case)]
+                tool_name = case.tool_call["name"]
+                responses = []
+                if tool_name == "cancel_order":
+                    responses.append(_tool_call_message("load_tool", {"name": tool_name}, "call_load_cancel"))
+                responses.append(
+                    _tool_call_message(tool_name, case.tool_call["arguments"], f"call_{case.case_id}"),
+                )
                 if mode == "none":
                     responses.append(_text_message("该操作当前无法执行，本次未修改任何数据。"))
                 elif mode == "chat":

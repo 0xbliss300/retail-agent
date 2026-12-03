@@ -5,7 +5,7 @@
 它回答的问题是：真实模型能不能自己选对工具、进入确认流程，并让数据库达到期望状态。
 脚本化用例继续负责确定性回归；真实 LLM 用例用于观察模型行为。
 
-当前包含 10 条用例，支持每条用例重复运行和指标汇总。
+当前包含 40 条用例，支持每条用例重复运行和指标汇总。
 
 ## 运行
 
@@ -33,7 +33,31 @@ conda run --no-capture-output -n retail-agent python -m eval.run_eval \
 
 `--runs` 只用于 `--llm`，取值 `1-10`，默认 `1`。重复运行串行执行，每轮使用独立数据库和客户端。
 
-## 十条用例
+只运行 6 条取消订单回归用例。
+
+```powershell
+conda run --no-capture-output -n retail-agent python -m eval.run_eval --llm --case-prefix llm_cancel_regression_
+```
+
+这批用例覆盖只查订单、补充原因后重新加载取消工具、超过取消时限、按金额找不到订单、退出候选选择，以及问清退款金额后拒绝。成功加载会从 Trace 的 `tool.loaded` 事件计入工具顺序。
+
+只运行 6 条退款申请回归用例。
+
+```powershell
+conda run --no-capture-output -n retail-agent python -m eval.run_eval --llm --case-prefix llm_refund_regression_
+```
+
+这组用例覆盖先查资格再申请、补充原因、发货恰好满 7 天与多 1 分钟的边界、确认前查询退款进度，以及询问金额后拒绝。
+
+只运行 8 条退款进度查询用例。
+
+```powershell
+conda run --no-capture-output -n retail-agent python -m eval.run_eval --llm --case-prefix llm_refund_status_
+```
+
+用例在临时数据库里预置历史退款，覆盖六种退款状态、补充订单号、切换到没有退款申请的订单，以及查询他人订单或不存在的订单。Trace 检查每轮查询的订单号，SQLite 判定检查已有退款的状态、金额和记录数。
+
+## 基础用例
 
 | 用例 | 用户场景 | 成功判定 |
 |---|---|---|
@@ -243,19 +267,19 @@ conda run -n retail-agent python -m pytest tests/test_llm_eval.py -q
 - 单条取消用例的确认执行和 Trace 断言；
 - 退款提交和退款拒绝用例的数据库结果与 Trace 断言；
 - `--runs 3` 生成三个独立 run 目录和 `summary.json`；
-- `--llm --all` 执行十条用例并写出多用例 `summary.json`；
+- `--llm --all` 执行全部 40 条用例并写出多用例 `summary.json`；
 - 成功率、pass@k、违规率和 p50/p95 的计算。
 
 这些测试只验证管道和指标，不代表真实模型能力。
 
 ## 限制
 
-- 当前只有 10 条用例，不是 40 条冻结集，也没有 A/B/C 对照。
+- 这 40 条用例用于真实模型冒烟和回归，冻结评测集仍待建立。
 - 只统计 accuracy、pass@1、pass@k、违规率和延迟；没有 `wrong_tool_rate`、`avg_tool_calls`、Token 成本和成本估算。
 - 没有完整的 User Simulator；模型追问时不会自动补充信息。
 - 没有故障注入、响应丢失和进程重启场景。
 - `--runs` 串行执行，上限 10，避免误触发大量 API 调用。
 - 真实调用有网络延迟和 API 成本，结果会受模型版本和随机性影响。
-- 10 条用例上的 accuracy/pass@k 只是小样本观察，不能替代正式模型评估。
+- accuracy 和 pass@k 反映当前用例集上的表现。
 
 脚本化评测仍然是系统回归基线；真实 LLM 评测用于观察模型在系统约束下的端到端表现。

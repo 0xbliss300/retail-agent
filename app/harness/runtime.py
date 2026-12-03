@@ -7,6 +7,7 @@
 """
 
 import json
+import os
 from collections.abc import Generator
 from dataclasses import dataclass
 from datetime import UTC, datetime
@@ -31,20 +32,42 @@ from app.harness.budget import (
     ExecutionBudget,
 )
 from app.harness.confirmation import load_active_confirmation, reject_confirmation
-from app.harness.context import trim_messages
+from app.harness.context import MAX_CONTEXT_BYTES, ContextBudgetExceeded, build_context
 from app.harness.order_selection import (
     asks_cancel_eligibility,
     cancel_amount_cents,
     order_reference,
+    requests_order_cancellation,
     requires_cancel_lookup,
     selected_order,
 )
-from app.harness.tool_executor import PENDING_QUESTION_TOOLS, PENDING_TOOL_NOT_ALLOWED, execute_tool
+from app.harness.tool_executor import (
+    LOAD_TOOL,
+    PENDING_QUESTION_TOOLS,
+    PENDING_TOOL_NOT_ALLOWED,
+    execute_tool,
+)
 from app.observability.tracing import emit_trace, new_run_id
 
 PENDING_QUESTION_TOOL_SCHEMAS = [
     tool for tool in TOOLS if tool["function"]["name"] in PENDING_QUESTION_TOOLS
 ]
+BASE_MODEL_TOOLS = [tool for tool in TOOLS if tool["function"]["name"] != "cancel_order"]
+CANCEL_TOOL_SCHEMA = next(tool for tool in TOOLS if tool["function"]["name"] == "cancel_order")
+LOAD_TOOL_SCHEMA = {
+    "type": "function",
+    "function": {
+        "name": LOAD_TOOL,
+        "description": "按订单号取消时，先单独请求加载 cancel_order。加载成功后下一次才能调用。",
+        "parameters": {
+            "type": "object",
+            "properties": {"name": {"type": "string", "enum": ["cancel_order"]}},
+            "required": ["name"],
+            "additionalProperties": False,
+        },
+    },
+}
+CONTEXT_BUDGET_ANSWER = "本轮上下文超出处理上限。请缩短输入，或把查询分成几次再试。"
 
 
 @dataclass
@@ -351,14 +374,6 @@ def _pending_question_messages(
             ensure_ascii=False,
         ),
     }
-    if model_messages[0]["role"] == "system":
-        system = model_messages[0]
-        model_messages[0] = {
-            **system,
-            "content": f"{system['content']}\n\n{PENDING_QUESTION_PROMPT}",
-        }
-    else:
-        model_messages.insert(0, {"role": "system", "content": PENDING_QUESTION_PROMPT})
     return model_messages
 
 
@@ -473,6 +488,7 @@ def _execute(
 ) -> Generator[dict, None, str]:
     """唯一的执行内核；``stream`` 只决定输出通道，不改变任何执行规则。"""
     user_index = len(messages)
+    turn_start_order_id = state.last_queried_order_id
     messages.append({"role": "user", "content": user_message})
 
     current_time = now if now is not None else datetime.now(UTC)
@@ -544,9 +560,19 @@ def _execute(
 
     logistics_order_id = None
     looked_up_order = False
-    cancel_needs_lookup = not pending_question and requires_cancel_lookup(user_message)
-    exposed_tools = PENDING_QUESTION_TOOL_SCHEMAS if pending_question else TOOLS
-    buffer_tool_turns = pending_question or cancel_needs_lookup
+    previous_user_message = next((
+        messages[index]["content"] for index in range(user_index - 1, -1, -1)
+        if messages[index]["role"] == "user"
+    ), "")
+    cancel_requested = not pending_question and requests_order_cancellation(
+        user_message, previous_user_message,
+    )
+    cancel_needs_lookup = cancel_requested and requires_cancel_lookup(user_message)
+    exposed_tools = PENDING_QUESTION_TOOL_SCHEMAS if pending_question else BASE_MODEL_TOOLS
+    if cancel_requested and not cancel_needs_lookup:
+        exposed_tools = [*exposed_tools, LOAD_TOOL_SCHEMA]
+    max_context_bytes = int(os.environ.get("AGENT_CONTEXT_MAX_BYTES", MAX_CONTEXT_BYTES))
+    buffer_tool_turns = pending_question or cancel_requested
     for step in range(max_steps):
         if budget.expired():
             answer = TIME_BUDGET_ANSWER
@@ -560,24 +586,39 @@ def _execute(
             yield from _emit_answer(messages, answer, stream=stream)
             return answer
 
-        emit_trace("model.start", run_id=trace_id, step=step, message_count=len(messages))
+        model_messages = (
+            _pending_question_messages(messages, user_index, active, turn_start_order_id)
+            if active is not None else messages
+        )
+        try:
+            window, context_stats = build_context(
+                model_messages,
+                exposed_tools,
+                user_index=user_index,
+                last_queried_order_id=None if pending_question else turn_start_order_id,
+                system_addendum=PENDING_QUESTION_PROMPT if pending_question else None,
+                max_bytes=max_context_bytes,
+            )
+        except ContextBudgetExceeded as exc:
+            emit_trace(
+                "context.budget_exceeded", run_id=trace_id, step=step,
+                message_count=exc.message_count, request_bytes=exc.request_bytes, max_bytes=max_context_bytes,
+            )
+            yield from _emit_answer(messages, CONTEXT_BUDGET_ANSWER, stream=stream)
+            return CONTEXT_BUDGET_ANSWER
+
+        if context_stats["dropped"] or context_stats["truncated"]:
+            emit_trace("context.trimmed", run_id=trace_id, step=step, **context_stats)
+        allowed_tools = frozenset(tool["function"]["name"] for tool in exposed_tools)
+        emit_trace(
+            "model.start", run_id=trace_id, step=step, message_count=len(window),
+            request_bytes=context_stats["request_bytes"], available_tool_count=len(allowed_tools),
+        )
         model_started = monotonic()
         model_status = "ok"
         message = None
         streamed_parts: list[str] = []
         try:
-            model_messages = (
-                _pending_question_messages(messages, user_index, active, state.last_queried_order_id)
-                if active is not None else messages
-            )
-            window, context_stats = trim_messages(model_messages)
-            if context_stats["dropped"] or context_stats["truncated"]:
-                emit_trace(
-                    "context.trimmed",
-                    run_id=trace_id,
-                    step=step,
-                    **context_stats,
-                )
             if stream:
                 for kind, value in stream_model(client, window, exposed_tools):
                     if kind == "token":
@@ -608,7 +649,7 @@ def _execute(
         if stream and message is None:
             raise RuntimeError("流式模型没有返回完整消息")
 
-        # 等待确认或按金额取消时，仅显示没有工具调用的模型回复。
+        # 等待确认或处理取消时，仅显示没有工具调用的模型回复。
         if stream and (not buffer_tool_turns or not message.tool_calls):
             if buffer_tool_turns:
                 for part in streamed_parts:
@@ -643,7 +684,7 @@ def _execute(
                 result = {"ok": False, "error": "AWAITING_CONFIRMATION"}
             elif order_lookup_answer is not None or cancel_lookup is not None:
                 result = {"ok": False, "error": "ORDER_SELECTION_REQUIRED"}
-            elif (
+            elif tool_call.function.name in allowed_tools and (
                 (looking_up_order and tool_call.function.name == "get_logistics")
                 or ((cancel_needs_lookup or looked_up_order) and tool_call.function.name == "cancel_order")
             ):
@@ -654,15 +695,22 @@ def _execute(
                 exhausted = True
             else:
                 budget.consume_tool()
-                result = call_tool(tool_call, logistics_order_id=logistics_order_id)
+                result = call_tool(
+                    tool_call, logistics_order_id=logistics_order_id,
+                    allowed_tools=allowed_tools, allow_cancel_lookup=cancel_needs_lookup,
+                )
                 if result.get("ok"):
                     name = tool_call.function.name
-                    if name == "get_order" and (order_id := result.get("order", {}).get("order_id")):
-                        state.last_queried_order_id = order_id
-                    elif name in {"get_logistics", "get_refund_status", "check_refund_eligibility"} and (
-                        order_id := result.get("order_id")
-                    ):
-                        state.last_queried_order_id = order_id
+                    if name == LOAD_TOOL:
+                        # 当前批次继续使用 allowed_tools，新名单从下次模型调用生效。
+                        exposed_tools = [*BASE_MODEL_TOOLS, CANCEL_TOOL_SCHEMA]
+                        emit_trace("tool.loaded", run_id=trace_id, step=step, tool=result["loaded_tool"])
+                    elif name in {
+                        "get_order", "get_logistics", "get_refund_status", "check_refund_eligibility",
+                    }:
+                        order = result.get("order", {}) if name == "get_order" else result
+                        if order_id := order.get("order_id"):
+                            state.last_queried_order_id = order_id
                 if result.get("status") == "awaiting_confirmation":
                     awaiting = result
                 if tool_call.function.name == "find_orders_by_amount" and result.get("ok"):
@@ -708,7 +756,9 @@ def _execute(
             yield from _emit_answer(messages, answer, stream=stream)
             return answer
 
-        if pending_question and all(result.get("error") == PENDING_TOOL_NOT_ALLOWED for result in tool_results):
+        if pending_question and all(
+            result.get("error") == PENDING_TOOL_NOT_ALLOWED for result in tool_results
+        ):
             answer = "你可以继续查询订单或政策。要发起新的操作，请先确认或放弃当前操作。"
             yield from _emit_answer(messages, answer, stream=stream)
             return answer

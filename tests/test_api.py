@@ -284,12 +284,13 @@ def test_chat_rejects_invalid_requests(api_client, payload, status, error):
 
 
 def test_chat_prepares_then_confirms_a_cancel(api_client, monkeypatch):
+    replies = iter([
+        tool_reply("load_tool", {"name": "cancel_order"}),
+        tool_reply("cancel_order", {"order_id": "ORD-API-1", "reason": "不需要了"}),
+    ])
     monkeypatch.setattr(
         "app.harness.runtime.request_model",
-        lambda *args: tool_reply(
-            "cancel_order",
-            {"order_id": "ORD-API-1", "reason": "不需要了"},
-        ),
+        lambda *args: next(replies),
     )
 
     first = chat(api_client, "取消 ORD-API-1，不需要了")

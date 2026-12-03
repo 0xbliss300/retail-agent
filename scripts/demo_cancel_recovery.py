@@ -19,18 +19,24 @@ from app.storage.seed import seed_cancellation_orders, seed_demo_accounts
 
 
 def offline_model(client, messages, tools):
-    order = re.search(r"\bORD-300[12]\b", messages[-1]["content"], re.IGNORECASE)
-    if order is None:
+    question = next(message["content"] for message in reversed(messages) if message["role"] == "user")
+    order = re.search(r"\bORD-300[12]\b", question, re.IGNORECASE)
+    names = {tool["function"]["name"] for tool in tools}
+    if order is None or not names.intersection({"load_tool", "cancel_order"}):
         yield "message", ChatCompletionMessage(role="assistant", content="请输入：取消 ORD-3002，不需要了。")
         return
+    if "load_tool" in names:
+        name, arguments = "load_tool", {"name": "cancel_order"}
+    else:
+        name, arguments = "cancel_order", {"order_id": order[0].upper(), "reason": "不需要了"}
     yield "message", ChatCompletionMessage(
         role="assistant",
         tool_calls=[{
-            "id": "demo_cancel",
+            "id": f"demo_{name}",
             "type": "function",
             "function": {
-                "name": "cancel_order",
-                "arguments": json.dumps({"order_id": order[0].upper(), "reason": "不需要了"}),
+                "name": name,
+                "arguments": json.dumps(arguments),
             },
         }],
     )

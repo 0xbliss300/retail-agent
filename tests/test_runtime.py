@@ -4,15 +4,19 @@ import json
 import sqlite3
 import tempfile
 import unittest
+from contextlib import closing
 from pathlib import Path
 from unittest.mock import patch
 
+import pytest
 from openai.types.chat import ChatCompletionMessage
 
 from app.agent.prompts import SYSTEM_PROMPT
 from app.agent.scope import SCOPE_REFUSAL, off_topic_reason
+from app.harness.conversation import new_conversation, send_message
 from app.harness.runtime import create_messages, run_agent, stream_agent
 from app.harness.tool_executor import execute_tool
+from app.storage import database, seed
 
 
 def reply(content=None, arguments=None, name="get_order"):
@@ -135,6 +139,101 @@ class RuntimeTests(unittest.TestCase):
 
                 self.assertEqual(stream_answer, sync_answer)
                 self.assertEqual(stream_messages, sync_messages)
+
+
+@pytest.fixture
+def cancellation_demo(tmp_path, monkeypatch):
+    monkeypatch.setattr(database, "DB_PATH", tmp_path / "retail.db")
+    database.init_db()
+    seed.seed_cancellation_orders()
+    return new_conversation(user_id="USER-001")
+
+
+def test_model_loads_cancel_then_prepares_confirmation(cancellation_demo, monkeypatch, tmp_path):
+    trace = tmp_path / "trace.jsonl"
+    monkeypatch.setenv("TRACE_ENABLED", "true")
+    monkeypatch.setenv("TRACE_PATH", str(trace))
+    load = reply(name="load_tool", arguments='{"name":"cancel_order"}')
+    cancel = reply(name="cancel_order", arguments='{"order_id":"ORD-3001","reason":"不需要了"}')
+    early_cancel = cancel.tool_calls[0].model_copy(update={"id": "call_early_cancel"})
+    batch = load.model_copy(update={"tool_calls": [load.tool_calls[0], early_cancel]})
+    tool_lists = []
+
+    def model(client, messages, tools):
+        tool_names = {tool["function"]["name"] for tool in tools}
+        tool_lists.append(tool_names)
+        if len(tool_lists) == 1:
+            assert "load_tool" in tool_names and "cancel_order" not in tool_names
+            return batch
+        assert "cancel_order" in tool_names and "load_tool" not in tool_names
+        assert json.loads(messages[-2]["content"])["loaded_tool"] == "cancel_order"
+        assert json.loads(messages[-1]["content"])["error"] == "TOOL_NOT_ALLOWED"
+        with closing(database.get_connection()) as conn:
+            assert conn.execute("SELECT COUNT(*) FROM confirmations").fetchone()[0] == 0
+        return cancel
+
+    monkeypatch.setattr("app.harness.runtime.request_model", model)
+    response = send_message(context=cancellation_demo, message="帮我取消 ORD-3001，不需要了", client=None)
+
+    assert len(tool_lists) == 2
+    assert response["pending_action"]["order_id"] == "ORD-3001"
+    assert response["pending_action"]["status"] == "pending"
+    with closing(database.get_connection()) as conn:
+        assert conn.execute("SELECT status FROM orders WHERE order_id='ORD-3001'").fetchone()[0] == "unpaid"
+        assert conn.execute("SELECT COUNT(*) FROM confirmations").fetchone()[0] == 1
+        assert conn.execute("SELECT COUNT(*) FROM operation_logs").fetchone()[0] == 0
+        assert conn.execute("SELECT COUNT(*) FROM refund_requests").fetchone()[0] == 0
+    events = [json.loads(line) for line in trace.read_text(encoding="utf-8").splitlines()]
+    assert [event["available_tool_count"] for event in events if event["event"] == "model.start"] == [
+        len(tools) for tools in tool_lists
+    ]
+    assert [event["step"] for event in events if event["event"] == "tool.loaded"] == [0]
+
+
+def test_cancel_tool_must_be_loaded_again_after_user_supplies_reason(cancellation_demo, monkeypatch):
+    load = reply(name="load_tool", arguments='{"name":"cancel_order"}')
+    cancel = reply(name="cancel_order", arguments='{"order_id":"ORD-3001","reason":"不需要了"}')
+    script = iter([
+        ("load_tool", load), ("cancel_order", reply("请提供取消原因。")),
+        ("load_tool", load), ("cancel_order", cancel),
+    ])
+
+    def model(client, messages, tools):
+        expected, response = next(script)
+        names = {tool["function"]["name"] for tool in tools}
+        assert names.intersection({"load_tool", "cancel_order"}) == {expected}
+        return response
+
+    monkeypatch.setattr("app.harness.runtime.request_model", model)
+    first = send_message(context=cancellation_demo, message="帮我取消 ORD-3001", client=None)
+    assert first["pending_action"] is None
+    assert first["reply"] == "请提供取消原因。"
+    second = send_message(context=cancellation_demo, message="不需要了", client=None)
+    assert second["pending_action"]["status"] == "pending"
+
+
+@pytest.mark.parametrize(("name", "arguments"), [
+    ("cancel_order", '{"order_id":"ORD-3001","reason":"不需要了"}'),
+    ("load_tool", '{"name":"cancel_order"}'),
+    ("find_orders_by_amount", '{"paid_amount_cents":0,"purpose":"cancel_order"}'),
+])
+def test_query_rejects_forged_cancellation(cancellation_demo, monkeypatch, name, arguments):
+    messages = cancellation_demo["messages"]
+
+    def model(client, window, tools):
+        assert {"load_tool", "cancel_order"}.isdisjoint(tool["function"]["name"] for tool in tools)
+        if window[-1]["role"] == "user":
+            return reply(name=name, arguments=arguments)
+        assert json.loads(window[-1]["content"]) == {"ok": False, "error": "TOOL_NOT_ALLOWED"}
+        return reply("请提供要查询的订单号。")
+
+    monkeypatch.setattr("app.harness.runtime.request_model", model)
+    scope = {key: cancellation_demo[key] for key in ("user_id", "session_id", "thread_id")}
+    with closing(database.get_connection()) as conn:
+        initial = list(conn.iterdump())
+        answer = run_agent("查一下这笔订单", messages=messages, client=None, **scope)
+        assert answer == "请提供要查询的订单号。"
+        assert list(conn.iterdump()) == initial
 
 
 if __name__ == "__main__":

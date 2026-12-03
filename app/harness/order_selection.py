@@ -18,6 +18,14 @@ _CANCEL_BY_AMOUNT = re.compile(
     r"(?:请|麻烦)?\s*(?:帮我|我要|我想)?\s*取消\s*(?:那笔|这笔|一笔)?\s*"
     rf"(?:[¥￥]\s*({_YUAN})|({_YUAN})\s*(?:元|块))\s*的?\s*订单"
 )
+_CANCEL_REQUEST = re.compile(
+    r"(?:`?ORD-[A-Z0-9-]+`?[^，,。！？!?\n]*[，,]\s*)?"
+    r"(?:请|麻烦)?\s*(?:帮我|给我|我要|我想|我需要)?\s*取消\s*"
+    r"(?:订单\s*)?(?:`?ORD-[A-Z0-9-]+`?|(?:这|那)(?:笔|个)(?:订单)?|订单)?"
+    r"\s*(?:吧|掉)?\s*(?:[，,。！!].*|(?:因为|原因|不需要|不要|不想要|买错|买重复).*)?",
+    re.IGNORECASE | re.DOTALL,
+)
+_CANCEL_DETAIL = re.compile(r"^(?:因为|原因[是为：:]|不需要了|不要了|不想要了|买错了|买重复了)")
 
 
 def cancel_amount_cents(message: str) -> int | None:
@@ -31,6 +39,22 @@ def cancel_amount_cents(message: str) -> int | None:
 def requires_cancel_lookup(message: str) -> bool:
     """有金额而无订单号的取消请求必须经过金额查找。"""
     return "取消" in message and bool(_PRICE.search(message)) and not _ORDER_NUMBER.search(message)
+
+
+def requests_order_cancellation(message: str, previous_user_message: str = "") -> bool:
+    """识别明确的取消请求，或紧接取消请求补充的订单号和原因。"""
+    text = message.strip()
+    if _CANCEL_REQUEST.fullmatch(text):
+        return True
+    if requires_cancel_lookup(text) and not asks_cancel_eligibility(text):
+        return bool(_CANCEL_BY_AMOUNT.match(text)) or any(
+            phrase in text for phrase in ("帮我取消", "给我取消", "我要取消", "我想取消", "请取消")
+        )
+    detail = text.rstrip("。！!.").strip()
+    return bool(
+        (_ORDER_NUMBER.fullmatch(detail) or _CANCEL_DETAIL.match(detail))
+        and _CANCEL_REQUEST.fullmatch(previous_user_message.strip())
+    )
 
 
 def selected_order(message: str, orders: list[dict]) -> str | None:

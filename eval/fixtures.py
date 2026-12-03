@@ -8,6 +8,7 @@ from pathlib import Path
 
 from app.storage import database
 from eval.case_schema import EvalCase
+from eval.llm_case_schema import LLMEvalCase
 
 FIXED_NOW = datetime(2026, 11, 3, 10, 0, tzinfo=UTC)
 
@@ -69,7 +70,7 @@ def seed_order(*, user_id: str, order: dict) -> None:
         conn.close()
 
 
-def seed_existing_refund(case: EvalCase) -> None:
+def seed_existing_refund(case: EvalCase | LLMEvalCase) -> None:
     """播种用例预置的售后申请；时间与金额由固定时钟和订单决定。"""
     refund = case.existing_refund
     if refund is None:

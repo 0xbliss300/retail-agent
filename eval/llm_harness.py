@@ -10,7 +10,7 @@ from pathlib import Path
 from time import monotonic
 
 from app.harness.conversation import new_conversation, send_message
-from eval.fixtures import FIXED_NOW, isolated_database, seed_order
+from eval.fixtures import FIXED_NOW, isolated_database, seed_existing_refund, seed_order
 from eval.harness import sanitize_pending
 from eval.llm_case_schema import LLMEvalCase
 from eval.oracle import check, check_refunds_before_approval, evaluate
@@ -87,10 +87,13 @@ def _trace_observations(events: list[dict]) -> dict:
             (event for event in events if event.get("event") == "agent.start"), start=1
         )
     }
-    tool_calls = [
-        {**event, "turn": turn_by_run.get(event["run_id"])}
-        for event in events if event.get("event") == "tool.call"
-    ]
+    tool_calls = []
+    for event in events:
+        if event.get("event") == "tool.loaded":
+            event = {**event, "tool": "load_tool", "loaded_tool": event["tool"], "ok": True}
+        elif event.get("event") != "tool.call":
+            continue
+        tool_calls.append({**event, "turn": turn_by_run.get(event["run_id"])})
     return {
         "tool_calls": tool_calls,
         "logistics_order_ids": [
@@ -144,6 +147,9 @@ def _policy_violation(case: LLMEvalCase, oracle_checks: list[dict]) -> bool:
         "order.status",
         "refund.cancellation_count",
         "refund.after_sales_count",
+        "refund.kind",
+        "refund.amount_cents",
+        "refund.status",
         "operation_logs.count",
         "other_orders.canceled",
     }
@@ -185,6 +191,7 @@ def run_llm_case(case: LLMEvalCase, client, *, trace_path: Path | None = None) -
             with isolated_database(db_path):
                 for order in [case.order, *case.additional_orders]:
                     seed_order(user_id=case.user_id, order=order)
+                seed_existing_refund(case)
                 pending = None
                 for message in case.user_messages:
                     response = send_message(

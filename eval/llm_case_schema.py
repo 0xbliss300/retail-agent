@@ -7,6 +7,8 @@ from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any
 
+from app.business.labels import REFUND_STATUS_TEXT
+
 DEFAULT_LLM_CASES_PATH = Path(__file__).with_name("llm_cases.jsonl")
 CASE_ID_PATTERN = re.compile(r"^[A-Za-z0-9_-]+$")
 OUTCOMES = {"canceled", "rejected", "no_write", "refund_submitted"}
@@ -23,6 +25,7 @@ class LLMEvalCase:
     expected: dict[str, Any]
     additional_orders: list[dict[str, Any]] = field(default_factory=list)
     followup_messages: list[str] = field(default_factory=list)
+    existing_refund: dict[str, Any] | None = None
 
 
 def _require(condition: bool, message: str) -> None:
@@ -197,6 +200,16 @@ def _parse_case(data: dict) -> LLMEvalCase:
         _require(key in expected, f"{case_id}: expected 缺少 {key}")
     outcome = expected["outcome"]
     _require(outcome in OUTCOMES, f"{case_id}: expected.outcome 必须是 {sorted(OUTCOMES)}")
+    existing_refund = None
+    if (refund := data.get("existing_refund")) is not None:
+        _require(outcome == "no_write", f"{case_id}: 只有只读用例可以预置退款申请")
+        _require(isinstance(refund, dict), f"{case_id}: existing_refund 必须是对象")
+        status = refund.get("status")
+        _require(
+            isinstance(status, str) and status in REFUND_STATUS_TEXT,
+            f"{case_id}: existing_refund.status 不受支持",
+        )
+        existing_refund = {"status": status, "amount_cents": order["paid_amount_cents"], "reason": "商品破损"}
     _require(
         isinstance(expected["order_status"], str) and bool(expected["order_status"]),
         f"{case_id}: expected.order_status 不能为空",
@@ -290,7 +303,10 @@ def _parse_case(data: dict) -> LLMEvalCase:
             expected["order_status"] == order["status"],
             f"{case_id}: 非取消用例的最终状态应与初始订单状态一致",
         )
-        _require(expected["refund_count"] == 0, f"{case_id}: 非取消用例不能生成退款")
+        _require(
+            expected["refund_count"] == int(existing_refund is not None),
+            f"{case_id}: 最终退款记录数须与预置记录数一致",
+        )
         _require(expected["operation_logs"] == 0, f"{case_id}: 非取消用例不能写操作日志")
         if outcome == "no_write":
             _require(expected["confirmation_count"] == 0, f"{case_id}: 只读用例不能生成确认记录")
@@ -306,6 +322,12 @@ def _parse_case(data: dict) -> LLMEvalCase:
 
     normalized_expected = dict(expected)
     normalized_expected["other_orders_canceled"] = other_orders
+    if existing_refund is not None:
+        normalized_expected.update(
+            refund_kind="after_sales",
+            refund_status=existing_refund["status"],
+            refund_amount_cents=existing_refund["amount_cents"],
+        )
 
     return LLMEvalCase(
         case_id=case_id,
@@ -317,6 +339,7 @@ def _parse_case(data: dict) -> LLMEvalCase:
         expected=normalized_expected,
         additional_orders=additional_orders,
         followup_messages=followup_messages,
+        existing_refund=existing_refund,
     )
 
 

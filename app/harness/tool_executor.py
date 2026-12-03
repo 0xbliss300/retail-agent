@@ -35,6 +35,8 @@ from app.observability.tracing import emit_trace
 TOOL_TIMEOUT_SECONDS = 5.0
 PENDING_QUESTION_TOOLS = frozenset({"get_order", "get_logistics", "get_refund_status", "get_policy"})
 PENDING_TOOL_NOT_ALLOWED = "PENDING_CONFIRMATION_TOOL_NOT_ALLOWED"
+TOOL_NOT_ALLOWED = "TOOL_NOT_ALLOWED"
+LOAD_TOOL = "load_tool"
 
 
 class _InvalidArguments(ValueError):
@@ -244,13 +246,18 @@ def execute_tool(
     logistics_order_id: str | None = None,
     expected_cancel_amount: int | None = None,
     pending_question: bool = False,
+    allowed_tools: frozenset[str] | None = None,
+    allow_cancel_lookup: bool = False,
 ) -> dict:
+    """模型调用传入请求时的工具快照，服务端主动调用直接使用业务校验。"""
     name = tool_call.function.name
 
     if pending_question and name not in PENDING_QUESTION_TOOLS:
         return _rejected(name, PENDING_TOOL_NOT_ALLOWED, trace_id)
-    if name not in READ_ONLY_TOOLS | WRITE_TOOLS:
+    if name != LOAD_TOOL and name not in READ_ONLY_TOOLS | WRITE_TOOLS:
         return _rejected(name, "UNKNOWN_TOOL", trace_id)
+    if allowed_tools is not None and name not in allowed_tools:
+        return _rejected(name, TOOL_NOT_ALLOWED, trace_id)
 
     try:
         args = json.loads(tool_call.function.arguments)
@@ -259,6 +266,20 @@ def execute_tool(
 
     if not isinstance(args, dict):
         return _rejected(name, "INVALID_ARGUMENTS", trace_id)
+
+    if name == LOAD_TOOL:
+        if allowed_tools is None:
+            return _rejected(name, TOOL_NOT_ALLOWED, trace_id)
+        if args != {"name": "cancel_order"}:
+            return _rejected(name, "INVALID_ARGUMENTS", trace_id)
+        return {"ok": True, "loaded_tool": "cancel_order"}
+
+    # 金额查询的取消用途会让运行时生成确认卡，也需要本轮明确的取消意图。
+    if (
+        allowed_tools is not None and not allow_cancel_lookup
+        and name == "find_orders_by_amount" and args.get("purpose") == "cancel_order"
+    ):
+        return _rejected(name, TOOL_NOT_ALLOWED, trace_id)
 
     if (
         name == "get_logistics"
@@ -294,7 +315,7 @@ def execute_tool(
         result, attempts = {"ok": False, "error": "TOOL_ERROR"}, 0
 
     duration_ms = round((monotonic() - started) * 1000, 2)
-    trace_details = {}
+    trace_details = {"order_id": args["order_id"]} if name == "get_refund_status" else {}
     if result.get("ok") is True:
         if name == "get_logistics" and "order_id" in result:
             trace_details["order_id"] = result["order_id"]
