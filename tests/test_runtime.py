@@ -83,7 +83,9 @@ class RuntimeTests(unittest.TestCase):
         with patch("app.harness.runtime.request_model",
                    return_value=reply(arguments='{"order_id":"ORD-1001"}')) as model:
             answer = run_agent("查订单", "USER-001", messages, None, max_steps=2)
-        self.assertEqual(model.call_count, 2)
+        self.assertEqual(model.call_count, 3)
+        assert model.call_args.args[2] == []
+        self.assertEqual(sum(m["role"] == "tool" for m in messages), 2)
         self.assertIn("步数上限", answer)
         self.assertEqual(messages[-1], {"role": "assistant", "content": answer})
         self.assertEqual(len(create_messages(SYSTEM_PROMPT)), 1)

@@ -65,7 +65,7 @@ def multi_call(count: int) -> ChatCompletionMessage:
 def install_model(monkeypatch, message: ChatCompletionMessage) -> None:
     monkeypatch.setattr(
         "app.harness.runtime.request_model",
-        lambda client, messages, tools: message,
+        lambda client, messages, tools, **kwargs: message,
     )
 
 

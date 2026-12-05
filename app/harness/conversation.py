@@ -1,4 +1,4 @@
-"""对话编排：HTTP 入口使用的会话打开、消息处理和保存。"""
+"""对话编排：打开会话、处理消息和恢复未完成的物流查询。"""
 
 import sqlite3
 from datetime import UTC, datetime
@@ -19,6 +19,7 @@ from app.harness.runtime import (
     ConversationState,
     create_messages,
     format_confirmation_result,
+    resume_logistics_checkpoint,
     run_agent,
     stream_agent,
 )
@@ -53,6 +54,7 @@ def _save_context(context: dict, current: datetime) -> tuple[bool, str | None]:
             cancel_selection=context["state"].cancel_selection,
             last_queried_order_id=context["state"].last_queried_order_id,
             pending_clarification=context["state"].pending_clarification,
+            logistics_candidate_order_ids=context["state"].logistics_candidate_order_ids,
             now=current,
             expected_version=context["version"],
         )
@@ -61,6 +63,52 @@ def _save_context(context: dict, current: datetime) -> tuple[bool, str | None]:
         return False, HISTORY_CONFLICT_WARNING
     except (sqlite3.Error, ValueError, TypeError):
         return False, HISTORY_FAILURE_WARNING
+
+
+def run_checkpointed_turn(*, context: dict, message: str, client, now: datetime | None = None) -> str:
+    """在终端对话中启用任务检查点，并更新后续保存所需的会话版本。"""
+    completed_count = len(context["messages"])
+    state = context["state"]
+
+    def save_checkpoint(checkpoint: dict) -> None:
+        context["version"] = save_conversation(
+            user_id=context["user_id"],
+            session_id=context["session_id"],
+            thread_id=context["thread_id"],
+            messages=context["messages"][:completed_count],
+            now=_current_time(now),
+            expected_version=context["version"],
+            cancel_selection=state.cancel_selection,
+            last_queried_order_id=state.last_queried_order_id,
+            pending_clarification=state.pending_clarification,
+            logistics_candidate_order_ids=state.logistics_candidate_order_ids,
+            task_checkpoint=checkpoint,
+        )
+        context["task_checkpoint"] = checkpoint
+        emit_trace(
+            "task.checkpoint_saved", run_id=checkpoint["run_id"],
+            next_tool="get_logistics", order_id=checkpoint["order_id"],
+        )
+
+    return run_agent(
+        message, context["user_id"], context["messages"], client,
+        session_id=context["session_id"], thread_id=context["thread_id"],
+        now=now, state=state, save_checkpoint=save_checkpoint,
+    )
+
+
+def resume_checkpointed_turn(*, context: dict) -> str:
+    """续跑刚按当前用户和会话读取出的检查点，得到可保存的完整轮次。"""
+    checkpoint = context["task_checkpoint"]
+    emit_trace(
+        "task.resumed", run_id=checkpoint["run_id"],
+        next_tool="get_logistics", order_id=checkpoint["order_id"],
+    )
+    return resume_logistics_checkpoint(
+        checkpoint,
+        user_id=context["user_id"], session_id=context["session_id"], thread_id=context["thread_id"],
+        messages=context["messages"], state=context["state"],
+    )
 
 
 def new_conversation(*, user_id: str) -> dict:
@@ -125,6 +173,7 @@ def open_conversation(
             cancel_selection=snapshot["cancel_selection"],
             last_queried_order_id=snapshot["last_queried_order_id"],
             pending_clarification=snapshot["pending_clarification"],
+            logistics_candidate_order_ids=snapshot["logistics_candidate_order_ids"],
         )
         state.discard_finished_clarification(active)
 

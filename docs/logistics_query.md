@@ -37,8 +37,8 @@ CLI 和 HTTP 入口仍需现有模型配置来创建客户端。明确物流查�
 
 用户提供实付金额时，模型把金额换算成分并调用 `find_orders_by_amount`。SQLite 先按当前用户和实付金额筛选，再分页。工具每页输出至多五笔候选，包含订单号、付款时间及分页信息。
 
-- 第一页只有一笔且没有后续页时，模型用该订单号调用 `get_logistics`，运行时校验两次调用的订单是否一致。
-- 同额订单有多笔时，助手显示候选，请用户提供要查的订单号。后续候选可用「看更多」查看。
+- 第一页只有一笔且没有后续页时，后续物流查询必须使用已匹配的订单号。终端识别到「帮我查 129 元那笔订单的物流」这一类明确请求时，Harness 先保存检查点，再直接调用 `get_logistics`。其他句式由模型发起下一次工具调用，运行时校验订单号。
+- 同额订单有多笔时，助手显示编号候选。用户可以提供订单号，或说「查刚才列表第二笔的物流」。序号对应最近展示的候选页。后续候选可用「看更多」查看。
 - 第一页没有匹配时，助手请用户核对金额或提供订单号。
 
 真实模型评测命令各自建立临时数据库，覆盖唯一、多笔和零笔匹配。评测从 Trace 核对金额、工具调用顺序和最终查询的订单号。
@@ -48,6 +48,42 @@ python -m eval.run_eval --llm --case llm_vague_logistics
 python -m eval.run_eval --llm --case llm_vague_logistics_multiple
 python -m eval.run_eval --llm --case llm_vague_logistics_no_match
 ```
+
+### 验证候选列表被裁剪后仍能按序号查询
+
+已有数据库可运行 `conda run -n retail-agent python -m app.storage.database` 补齐会话字段。在终端按同一个实付金额查出多笔订单后，可以先问几轮退款或取消政策，再说「查刚才列表第二笔的物流」。重新打开最近 10 分钟内更新过的同一会话也可以继续查询。
+
+下面的离线验收使用临时 SQLite 数据库，准备两笔实付 89 元的订单，展示候选后插入 12 轮政策问答。它会检查列表确实从模型输入中被裁掉，并在恢复会话后验证只查询第二笔 `ORD-2002`，返回运单 `MOCK2002001` 和查询前新增的模拟轨迹。
+
+```powershell
+conda run -n retail-agent python -m pytest tests/test_context_trim.py -k restored_logistics_candidates
+```
+
+### 在终端验证断点续跑
+
+现有数据库先运行一次 `python -m app.storage.database` 以迁移表结构。下面的离线演示使用单独的 SQLite 文件，会在每次启动时应用迁移。
+
+```powershell
+$db = Join-Path ([System.IO.Path]::GetTempPath()) ("retail-task-" + [guid]::NewGuid() + ".db")
+python -m scripts.demo_task_resume --db $db --interrupt-after-lookup
+```
+
+输入「帮我查 129 元那笔订单的物流」。看到「检查点已提交，模拟进程中断」后，进程以退出码 `75` 结束。在同一个 PowerShell 窗口重启并选择标有「待续跑」的会话。
+
+```powershell
+python -m scripts.demo_task_resume --db $db
+```
+
+选择会话后，助手直接返回 `ORD-2001` 的运单 `MOCK2001001` 和最新轨迹「模拟：到达分拨中心」。输入 `exit`，再检查工具轨迹。
+
+```powershell
+Get-Content -Encoding utf8 "$db.jsonl" |
+    ForEach-Object { $_ | ConvertFrom-Json } |
+    Where-Object { $_.event -eq 'tool.call' } |
+    Format-Table run_id, tool, attempts, order_id
+```
+
+同一个 `run_id` 下应有一次 `find_orders_by_amount` 和一次 `get_logistics`。最终回复和检查点清除在同一事务内提交，再打开会话只会加载历史。检查点沿用会话的 10 分钟恢复期限，当前只覆盖终端中命中唯一订单的明确金额物流查询。
 
 ## 新增代码的作用
 

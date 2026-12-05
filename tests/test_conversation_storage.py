@@ -3,7 +3,7 @@
 import json
 from contextlib import closing
 from copy import deepcopy
-from datetime import datetime, timedelta, timezone
+from datetime import UTC, datetime, timedelta
 
 import pytest
 
@@ -14,7 +14,7 @@ from app.storage import database, persistence
 def conversation_db(tmp_path, monkeypatch):
     monkeypatch.setattr(database, "DB_PATH", tmp_path / "retail.db")
     database.init_db()
-    return datetime(2026, 10, 31, 2, tzinfo=timezone.utc)
+    return datetime(2026, 10, 31, 2, tzinfo=UTC)
 
 
 def history():
@@ -62,7 +62,7 @@ def test_migration_recovers_legacy_selection_and_saves_it_with_history(tmp_path,
     selection = {"orders": [{"order_id": "ORD-891"}, {"order_id": "ORD-892"}]}
     messages = history()
     messages[-1]["cancel_selection"] = selection
-    now = datetime(2026, 10, 31, 2, tzinfo=timezone.utc)
+    now = datetime(2026, 10, 31, 2, tzinfo=UTC)
     with closing(database.get_connection()) as conn, conn:
         conn.execute("""
             CREATE TABLE chat_threads (
@@ -84,6 +84,7 @@ def test_migration_recovers_legacy_selection_and_saves_it_with_history(tmp_path,
     assert snapshot["cancel_selection"] == selection
     assert snapshot["last_queried_order_id"] is None
     assert snapshot["pending_clarification"] is None
+    assert snapshot["logistics_candidate_order_ids"] is None
     messages += [
         {"role": "user", "content": "先告诉我取消政策"},
         {"role": "assistant", "content": "这里是取消政策。"},
@@ -193,3 +194,44 @@ def test_unfinished_turn_is_not_saved(conversation_db, ending):
             **CONTEXT, messages=messages, now=conversation_db, expected_version=0,
         )
     assert persistence.load_conversation(**CONTEXT) is None
+
+
+def test_only_matching_completion_can_clear_task_checkpoint(conversation_db):
+    now = conversation_db
+    original = history()
+    question = {"role": "user", "content": "帮我查 129 元那笔订单的物流"}
+    lookup = {
+        "role": "assistant",
+        "tool_calls": [{
+            "id": "call_amount", "type": "function",
+            "function": {"name": "find_orders_by_amount", "arguments": '{"paid_amount_cents":12900}'},
+        }],
+    }
+    result = {
+        "role": "tool", "tool_call_id": "call_amount",
+        "content": '{"ok":true,"orders":[{"order_id":"ORD-2001"}]}',
+    }
+    checkpoint = {"run_id": "run_amount", "order_id": "ORD-2001", "messages": [question, lookup, result]}
+    persistence.save_conversation(**CONTEXT, messages=original, now=now, expected_version=0)
+    version = persistence.save_conversation(
+        **CONTEXT, messages=original, now=now, expected_version=1, task_checkpoint=checkpoint,
+    )
+    database.init_db()
+    saved = persistence.load_conversation(**CONTEXT, now=now)
+    assert saved["messages"] == original
+    assert saved["task_checkpoint"] == checkpoint
+    assert saved["version"] == version
+    assert persistence.load_conversation(**{**CONTEXT, "user_id": "USER-002"}, now=now) is None
+
+    complete = original + checkpoint["messages"] + [{"role": "assistant", "content": "已到达分拨中心。"}]
+    with pytest.raises(persistence.ConversationConflict):
+        persistence.save_conversation(**CONTEXT, messages=complete, now=now, expected_version=version)
+    assert persistence.load_conversation(**CONTEXT, now=now) == saved
+
+    persistence.save_conversation(
+        **CONTEXT, messages=complete, now=now, expected_version=version,
+        completed_checkpoint_run_id=checkpoint["run_id"],
+    )
+    restored = persistence.load_conversation(**CONTEXT, now=now)
+    assert restored["messages"] == complete
+    assert restored["task_checkpoint"] is None

@@ -1,6 +1,6 @@
 """单轮对话的执行预算：限制工具调用总数与总耗时。
 
-``max_steps`` 只限制模型循环次数，管不住一次返回多个 tool_calls 的模型。
+``max_steps`` 只限制可调用工具的模型轮次，管不住一次返回多个 tool_calls 的模型。
 预算超限时不抛出异常、不静默截断，而是给每个未执行的工具补一条结构化结果，
 再返回确定性说明——否则消息序列会被破坏，下一轮请求直接 400。
 """
@@ -53,7 +53,10 @@ class ExecutionBudget:
         self._tool_calls += 1
 
     def expired(self) -> bool:
-        return self._clock() - self._started >= self.max_seconds
+        return self.remaining_seconds() <= 0
+
+    def remaining_seconds(self) -> float:
+        return self.max_seconds - (self._clock() - self._started)
 
     def snapshot(self) -> dict:
         return {
