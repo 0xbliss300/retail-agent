@@ -809,6 +809,10 @@ p {
   animation: blink 1s steps(1) infinite;
 }
 
+.bubble__actions {
+  margin-top: 8px;
+}
+
 .bubble__line + .bubble__line,
 .bubble__bullet + .bubble__bullet,
 .bubble__line + .bubble__bullet,

@@ -41,7 +41,7 @@ npm run build
 | 路由 | 页面 | 数据来源 |
 |---|---|---|
 | `/login` | 登录 | `POST /auth/login` 校验账号和密码；工作台通过 `GET /auth/me` 检查会话 |
-| `/app` | 售后对话工作台 | `POST /chat/stream`、`POST /confirm`、`POST /recover`、`GET /orders/{id}` |
+| `/app` | 售后对话工作台 | `POST /chat/stream`、`POST /chat/stream/resume`、`POST /confirm`、`POST /recover`、`GET /orders/{id}` |
 | `/app/orders` | 我的订单 | `GET /orders` |
 | `/app/orders/:orderId` | 订单详情与物流 | `GET /orders/{orderId}` |
 | `/app/refunds` | 退款申请 | `GET /refunds`（按状态筛选、分页） |
@@ -60,6 +60,7 @@ npm run build
 ## 已接入的真实能力
 
 - **流式对话**：逐块读取 SSE `token` 事件追加到气泡，`done` 事件落定会话编号、待确认操作与历史保存状态。
+- **物流查询断线续跑**：按金额匹配到唯一订单后，网页收到 `checkpoint` 才能恢复。原流中断时，点击原气泡里的「恢复物流查询」继续。续跑编号在当前对话页面的内存里保留，适用于刷新或切换对话前。
 - **显式确认**：确认卡片调用 `POST /confirm`，批准或拒绝都走服务端既有校验；模型不再判断用户意图。
 - **取消确认断线恢复**：网页在提交前保存 `confirmation_id`。刷新或重开对话时按同一编号查询，
   恢复待确认卡、已取消结果卡，或显示「暂未查到结果」和「重新查询」。参见[模拟验收](recovery_query.md#网页模拟验收)。
@@ -74,6 +75,49 @@ npm run build
 - **业务数据为模拟数据**：订单、退款、物流均为本地 SQLite 模拟记录，页面保留“示例数据”标注。
 - **最近对话**：浏览器只保留当前标签页和账号的记录，退出登录或切换账号时清空。服务端对话仍按登录身份恢复，默认可恢复 10 分钟。
 - **订单列表条数与设计稿不同**：列宽、状态标签、分页行为一致，但内容来自真实模拟数据。
+
+## 验收网页物流续跑
+
+按本页「启动」运行后端和前端，用演示账号 A 打开售后工作台。正常发送「帮我查 89 元那笔订单的物流」，默认模拟数据应返回 `ORD-2002` 和运单 `MOCK2002001`。
+
+要稳定模拟断流，可以在浏览器开发者工具的 Console 执行这段代码。它让下一条聊天流在转发完 `checkpoint` 后结束。
+
+```javascript
+const originalFetch = window.fetch.bind(window);
+window.fetch = async (url, options) => {
+  if (!new URL(url, location.href).pathname.endsWith("/chat/stream")) {
+    return originalFetch(url, options);
+  }
+  window.fetch = originalFetch;
+  const response = await originalFetch(url, options);
+  if (!response.ok || !response.body) return response;
+
+  let buffer = "";
+  const stopAtCheckpoint = new TransformStream({
+    transform(chunk, controller) {
+      buffer += chunk;
+      let boundary;
+      while ((boundary = buffer.indexOf("\n\n")) >= 0) {
+        const event = buffer.slice(0, boundary + 2);
+        buffer = buffer.slice(boundary + 2);
+        controller.enqueue(event);
+        if (event.startsWith("event: checkpoint\n")) {
+          controller.terminate();
+          return;
+        }
+      }
+    },
+    flush(controller) {
+      if (buffer) controller.enqueue(buffer);
+    },
+  });
+  const stream = response.body.pipeThrough(new TextDecoderStream())
+    .pipeThrough(stopAtCheckpoint).pipeThrough(new TextEncoderStream());
+  return new Response(stream, { status: response.status, headers: response.headers });
+};
+```
+
+再次发送同一句话。看到「恢复物流查询」后点击它，原气泡应显示运单和最新轨迹，输入框恢复可用。在 Network 中核对 `POST /chat/stream/resume` 的三个编号和原 `checkpoint` 事件一致。
 
 ## 验收两笔订单交叉查询
 

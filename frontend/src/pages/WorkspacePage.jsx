@@ -4,7 +4,7 @@ import AppShell from "../components/AppShell.jsx";
 import Icon, { PackageGlyph } from "../components/Icons.jsx";
 import MessageText from "../components/MessageText.jsx";
 import StatusPill from "../components/StatusPill.jsx";
-import { get, post, streamChat } from "../api.js";
+import { get, post, resumeChatStream, streamChat } from "../api.js";
 import {
   formatAmount,
   formatClock,
@@ -23,6 +23,9 @@ import {
 
 const SUGGESTIONS = ["查询我的订单", "查看 ORD-2002 的物流", "申请 ORD-2002 退款"];
 const ACTION_TIMEOUT_MS = 10000;
+const RESUMABLE_STREAM_ERRORS = new Set([
+  "STREAM_INTERRUPTED", "LOGISTICS_CONTINUATION_PAUSED", "STREAM_STORAGE_ERROR",
+]);
 
 function newId() {
   return `${Date.now().toString(36)}${Math.random().toString(36).slice(2, 7)}`;
@@ -105,6 +108,7 @@ export default function WorkspacePage() {
   const [sending, setSending] = useState(false);
   const [deciding, setDeciding] = useState(false);
   const [recovery, setRecovery] = useState(null);
+  const [logisticsResume, setLogisticsResume] = useState(null);
   const [banner, setBanner] = useState("");
 
   const scrollRef = useRef(null);
@@ -133,8 +137,8 @@ export default function WorkspacePage() {
   }, []);
 
   useEffect(() => {
-    persist(messages, session);
-  }, [messages, session, persist]);
+    if (!logisticsResume) persist(messages, session);
+  }, [messages, session, logisticsResume, persist]);
 
   useEffect(() => {
     if (scrollRef.current) {
@@ -153,6 +157,7 @@ export default function WorkspacePage() {
     setSending(false);
     setDeciding(false);
     setRecovery(null);
+    setLogisticsResume(null);
     saveActiveConversationId(id);
     return view;
   }, []);
@@ -287,10 +292,26 @@ export default function WorkspacePage() {
 
   const appendMessage = (message) => setMessages((current) => [...current, message]);
 
+  const updateAssistant = (id, update) => setMessages((current) =>
+    current.map((message) => message.id === id ? { ...message, ...update(message) } : message),
+  );
+
+  const finishReply = (assistantId, done, checkpoint) => {
+    setSession({ sessionId: done.session_id, threadId: done.thread_id });
+    setPending(done.pending_action ?? null);
+    setLogisticsResume(checkpoint && done.history_saved === false ? { assistantId, checkpoint } : null);
+    updateAssistant(assistantId, (message) => ({
+      text: done.reply || message.text,
+      streaming: false,
+      error: false,
+    }));
+    if (done.warning) setBanner(done.warning);
+  };
+
   const send = async (raw) => {
     const text = raw.trim();
     const view = viewRef.current;
-    if (!text || recovery || view.sending || view.deciding) return;
+    if (!text || recovery || logisticsResume || view.sending || view.deciding) return;
     view.sending = true;
     view.startedChat = true;
 
@@ -301,66 +322,77 @@ export default function WorkspacePage() {
     setSending(true);
     setBanner("");
 
-    let currentSession = session;
+    let checkpoint = null;
+    const callbacks = {
+      onToken(token) {
+        if (viewRef.current === view) {
+          updateAssistant(assistantId, (message) => ({ text: message.text + token }));
+        }
+      },
+      onCheckpoint(key) {
+        checkpoint = key;
+      },
+    };
     try {
       let done;
       try {
         done = await streamChat({
           message: text,
-          sessionId: currentSession?.sessionId,
-          threadId: currentSession?.threadId,
-          onToken: (token) => viewRef.current === view &&
-            setMessages((current) =>
-              current.map((message) =>
-                message.id === assistantId ? { ...message, text: message.text + token } : message,
-              ),
-            ),
+          sessionId: session?.sessionId,
+          threadId: session?.threadId,
+          ...callbacks,
         });
       } catch (error) {
         if (viewRef.current !== view) return;
-        if (error.code === "CONVERSATION_NOT_FOUND" && currentSession) {
+        if (error.code === "CONVERSATION_NOT_FOUND" && session) {
           setBanner("上一段对话已过期，已为你开始新的对话。");
-          currentSession = null;
           setSession(null);
-          done = await streamChat({
-            message: text,
-            onToken: (token) => viewRef.current === view &&
-              setMessages((current) =>
-                current.map((message) =>
-                  message.id === assistantId ? { ...message, text: message.text + token } : message,
-                ),
-              ),
-          });
+          done = await streamChat({ message: text, ...callbacks });
         } else {
           throw error;
         }
       }
 
       if (viewRef.current !== view) return;
-      setSession({ sessionId: done.session_id, threadId: done.thread_id });
-      setPending(done.pending_action ?? null);
-      setMessages((current) =>
-        current.map((message) =>
-          message.id === assistantId
-            ? { ...message, text: done.reply || message.text, streaming: false }
-            : message,
-        ),
-      );
-      if (done.warning) setBanner(done.warning);
+      finishReply(assistantId, done, checkpoint);
     } catch (error) {
       if (viewRef.current !== view) return;
-      setMessages((current) =>
-        current.map((message) =>
-          message.id === assistantId
-            ? {
-                ...message,
-                streaming: false,
-                error: true,
-                text: message.text || error.message || "回复失败，请稍后重试。",
-              }
-            : message,
-        ),
-      );
+      const canResume = checkpoint && RESUMABLE_STREAM_ERRORS.has(error.code);
+      if (canResume) setLogisticsResume({ assistantId, checkpoint });
+      updateAssistant(assistantId, (message) => ({
+        streaming: false,
+        error: true,
+        text: canResume ? "物流查询已中断，可以恢复本次查询。" :
+          message.text || error.message || "回复失败，请稍后重试。",
+      }));
+    } finally {
+      view.sending = false;
+      if (viewRef.current === view) setSending(false);
+    }
+  };
+
+  const resumeLogistics = async () => {
+    const view = viewRef.current;
+    if (!logisticsResume || view.sending || view.deciding) return;
+    const { assistantId, checkpoint } = logisticsResume;
+    view.sending = true;
+    setSending(true);
+    setBanner("");
+    try {
+      const done = await resumeChatStream(checkpoint);
+      if (viewRef.current !== view) return;
+      finishReply(assistantId, done, checkpoint);
+    } catch (error) {
+      if (viewRef.current !== view) return;
+      if (error.code === "TASK_RUN_NOT_FOUND") {
+        setLogisticsResume(null);
+        updateAssistant(assistantId, () => ({
+          error: true,
+          text: "本次物流查询已无法恢复，请重新发起查询。",
+        }));
+      } else {
+        setBanner("暂时无法恢复物流查询，请稍后重试。");
+      }
     } finally {
       view.sending = false;
       if (viewRef.current === view) setSending(false);
@@ -369,7 +401,7 @@ export default function WorkspacePage() {
 
   const decide = async (decision) => {
     const view = viewRef.current;
-    if (!session || !pending || recovery || view.sending || view.deciding) return;
+    if (!session || !pending || recovery || logisticsResume || view.sending || view.deciding) return;
     const request = {
       session_id: session.sessionId,
       thread_id: session.threadId,
@@ -419,7 +451,7 @@ export default function WorkspacePage() {
 
   const labels = decisionLabels(pending?.tool);
   const steps = flowSteps(pending?.tool);
-  const composerDisabled = sending || deciding || Boolean(recovery);
+  const composerDisabled = sending || deciding || Boolean(recovery || logisticsResume);
 
   return (
     <AppShell>
@@ -477,6 +509,18 @@ export default function WorkspacePage() {
                     <div className={`bubble ${message.error ? "bubble--error" : "bubble--assistant"}`}>
                       {message.text ? <MessageText text={message.text} /> : null}
                       {message.streaming ? <span className="bubble__cursor" /> : null}
+                      {logisticsResume?.assistantId === message.id ? (
+                        <div className="bubble__actions">
+                          <button
+                            className="btn btn--outline btn--sm"
+                            type="button"
+                            disabled={sending || deciding}
+                            onClick={resumeLogistics}
+                          >
+                            {sending ? "正在恢复物流查询…" : "恢复物流查询"}
+                          </button>
+                        </div>
+                      ) : null}
                     </div>
                   </div>
                 ),
@@ -512,7 +556,7 @@ export default function WorkspacePage() {
                   <button
                     className="btn btn--outline btn--sm"
                     type="button"
-                    disabled={deciding || sending}
+                    disabled={composerDisabled}
                     onClick={() => decide("reject")}
                   >
                     {labels.reject}
@@ -520,7 +564,7 @@ export default function WorkspacePage() {
                   <button
                     className="btn btn--primary btn--sm"
                     type="button"
-                    disabled={deciding || sending}
+                    disabled={composerDisabled}
                     onClick={() => decide("approve")}
                   >
                     {deciding ? "处理中…" : labels.approve}
@@ -553,7 +597,7 @@ export default function WorkspacePage() {
           </div>
 
           {banner ? (
-            <div style={{ padding: "0 26px 8px" }} className="note">
+            <div style={{ padding: "0 26px 8px" }} className="note" role="status">
               <Icon name="info" size={15} />
               {banner}
             </div>
