@@ -429,7 +429,8 @@ def _automatic_tool(
         error = "duration" if expired else "tool_calls"
         emit_trace("budget.exceeded", run_id=trace_id, kind=error, **budget.snapshot())
         answer = TIME_BUDGET_ANSWER if error == "duration" else TOOL_BUDGET_ANSWER
-        return {"ok": False, "answer": answer}
+        code = "TIME_BUDGET_EXCEEDED" if expired else "BUDGET_EXCEEDED"
+        return {"ok": False, "error": code, "answer": answer}
     budget.consume_tool()
     function = {"name": name, "arguments": json.dumps(args, ensure_ascii=False)}
     call = SimpleNamespace(function=SimpleNamespace(**function))
@@ -888,7 +889,22 @@ def _execute(
                 "order_id": logistics_order_id,
                 "messages": messages[user_index:],
             })
-            answer = _query_logistics(call_tool, logistics_order_id, budget, trace_id, messages, state)
+            if stream:
+                yield {"event": "checkpoint", "data": {"run_id": trace_id}}
+            result = _automatic_tool(
+                call_tool, "get_logistics", {"order_id": logistics_order_id}, budget, trace_id,
+                messages=messages,
+            )
+            if stream and result.get("error") in {"TIME_BUDGET_EXCEEDED", "BUDGET_EXCEEDED"}:
+                yield {
+                    "event": "error",
+                    "data": {
+                        "error": "LOGISTICS_CONTINUATION_PAUSED",
+                        "message": "订单已找到，请使用原运行编号继续查询物流。",
+                    },
+                }
+                return result["answer"]
+            answer = _logistics_answer(result, logistics_order_id, state)
             yield from _emit_answer(messages, answer, stream=stream)
             return answer
 
@@ -997,8 +1013,9 @@ def stream_agent(
     trace_id: str | None = None,
     budget: ExecutionBudget | None = None,
     state: ConversationState | None = None,
+    save_checkpoint: Callable[[dict], None] | None = None,
 ):
-    """流式入口：把同一个内核产出的 token 事件实时透传。"""
+    """流式入口：实时转发执行内核产出的事件。"""
     if max_steps < 1:
         raise ValueError("max_steps 必须至少为 1")
     yield from _execute(
@@ -1014,4 +1031,5 @@ def stream_agent(
         budget=budget or ExecutionBudget(),
         state=state if state is not None else ConversationState(),
         stream=True,
+        save_checkpoint=save_checkpoint,
     )

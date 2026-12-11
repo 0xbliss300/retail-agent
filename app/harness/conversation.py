@@ -44,7 +44,9 @@ def _current_time(now: datetime | None) -> datetime:
     return current
 
 
-def _save_context(context: dict, current: datetime) -> tuple[bool, str | None]:
+def _save_context(
+    context: dict, current: datetime, *, completed_checkpoint_run_id: str | None = None,
+) -> tuple[bool, str | None]:
     try:
         context["version"] = save_conversation(
             user_id=context["user_id"],
@@ -57,7 +59,10 @@ def _save_context(context: dict, current: datetime) -> tuple[bool, str | None]:
             logistics_candidate_order_ids=context["state"].logistics_candidate_order_ids,
             now=current,
             expected_version=context["version"],
+            completed_checkpoint_run_id=completed_checkpoint_run_id,
         )
+        context["task_checkpoint"] = None
+        context["completed_checkpoint_run_id"] = completed_checkpoint_run_id
         return True, None
     except ConversationConflict:
         return False, HISTORY_CONFLICT_WARNING
@@ -65,8 +70,8 @@ def _save_context(context: dict, current: datetime) -> tuple[bool, str | None]:
         return False, HISTORY_FAILURE_WARNING
 
 
-def run_checkpointed_turn(*, context: dict, message: str, client, now: datetime | None = None) -> str:
-    """在终端对话中启用任务检查点，并更新后续保存所需的会话版本。"""
+def _checkpoint_writer(context: dict, now: datetime | None):
+    """保留已完成的历史，将本轮中间状态单独写为检查点。"""
     completed_count = len(context["messages"])
     state = context["state"]
 
@@ -90,10 +95,15 @@ def run_checkpointed_turn(*, context: dict, message: str, client, now: datetime 
             next_tool="get_logistics", order_id=checkpoint["order_id"],
         )
 
+    return save_checkpoint
+
+
+def run_checkpointed_turn(*, context: dict, message: str, client, now: datetime | None = None) -> str:
+    """在终端对话中启用任务检查点，并更新后续保存所需的会话版本。"""
     return run_agent(
         message, context["user_id"], context["messages"], client,
         session_id=context["session_id"], thread_id=context["thread_id"],
-        now=now, state=state, save_checkpoint=save_checkpoint,
+        now=now, state=context["state"], save_checkpoint=_checkpoint_writer(context, now),
     )
 
 
@@ -124,6 +134,8 @@ def new_conversation(*, user_id: str) -> dict:
         "version": 0,
         "resumed": False,
         "active": None,
+        "task_checkpoint": None,
+        "completed_checkpoint_run_id": None,
     }
 
 
@@ -186,6 +198,8 @@ def open_conversation(
         "version": snapshot["version"] if snapshot is not None else 0,
         "resumed": snapshot is not None,
         "active": active,
+        "task_checkpoint": snapshot["task_checkpoint"] if snapshot is not None else None,
+        "completed_checkpoint_run_id": (snapshot or {}).get("completed_checkpoint_run_id"),
     }
 
 
@@ -277,6 +291,61 @@ def send_message(
         )
 
 
+def _stream_done(
+    context: dict, reply: str, history_saved: bool, warning: str | None, run_id: str | None,
+) -> dict:
+    data = {
+        "reply": reply,
+        "session_id": context["session_id"],
+        "thread_id": context["thread_id"],
+        "pending_action": pending_action(context["active"]),
+        "history_saved": history_saved,
+        "warning": warning,
+    }
+    if run_id is not None:
+        data["run_id"] = run_id
+    return {"event": "done", "data": data}
+
+
+def _stream_storage_error() -> dict:
+    return {
+        "event": "error",
+        "data": {"error": "STREAM_STORAGE_ERROR", "message": "暂时无法读取或保存聊天进度。"},
+    }
+
+
+def _finish_stream(
+    context: dict, reply: str, current: datetime, checkpoint_run_id: str | None,
+) -> dict:
+    scope = {key: context[key] for key in ("user_id", "session_id", "thread_id")}
+    active = load_active_confirmation(**scope, now=current)
+    context["active"] = active
+    context["state"].discard_finished_clarification(active)
+    saved, warning = _save_context(context, current, completed_checkpoint_run_id=checkpoint_run_id)
+    if checkpoint_run_id is not None and warning == HISTORY_CONFLICT_WARNING:
+        snapshot = load_conversation(**scope, now=current)
+        if snapshot is not None and snapshot["completed_checkpoint_run_id"] == checkpoint_run_id:
+            # 原连接与重连可能并发完成，采用先保存的回复。
+            reply = snapshot["messages"][-1]["content"]
+            saved, warning = True, None
+    return _stream_done(context, reply, saved, warning, checkpoint_run_id)
+
+
+def stream_checkpointed_turn(*, context: dict, run_id: str):
+    """从会话中匹配的检查点继续，或返回已经保存的同一次运行的最终回复。"""
+    try:
+        if context["completed_checkpoint_run_id"] == run_id:
+            done = _stream_done(context, context["messages"][-1]["content"], True, None, run_id)
+        else:
+            reply = resume_checkpointed_turn(context=context)
+            done = _finish_stream(context, reply, _current_time(None), run_id)
+    except sqlite3.Error:
+        yield _stream_storage_error()
+        return
+    yield {"event": "token", "data": {"text": done["data"]["reply"]}}
+    yield done
+
+
 def stream_message(
     *,
     context: dict,
@@ -301,8 +370,6 @@ def stream_message(
     )
     reply_parts: list[str] = []
     history_saved = False
-    warning = None
-    active = None
     status = "ok"
     try:
         try:
@@ -313,12 +380,19 @@ def stream_message(
                 client,
                 session_id=context["session_id"],
                 thread_id=context["thread_id"],
-                now=now,
+                now=current,
                 trace_id=run_id,
                 state=context["state"],
+                save_checkpoint=_checkpoint_writer(context, now),
             ):
                 if event.get("event") == "token":
                     reply_parts.append(event["data"]["text"])
+                elif event.get("event") == "checkpoint":
+                    event["data"].update(session_id=context["session_id"], thread_id=context["thread_id"])
+                elif event.get("event") == "error":
+                    status = "paused"
+                    yield event
+                    return
                 yield event
         except APIError:
             status = "model_error"
@@ -330,31 +404,18 @@ def stream_message(
                 },
             }
             return
-
-        active = load_active_confirmation(
-            user_id=context["user_id"],
-            session_id=context["session_id"],
-            thread_id=context["thread_id"],
-            now=_current_time(now),
-        )
-        context["active"] = active
-        context["state"].discard_finished_clarification(active)
-        history_saved, warning = _save_context(context, current)
-
-        yield {
-            "event": "done",
-            "data": {
-                "reply": "".join(reply_parts),
-                "session_id": context["session_id"],
-                "thread_id": context["thread_id"],
-                "pending_action": pending_action(active),
-                "history_saved": history_saved,
-                "warning": warning,
-            },
-        }
+        checkpoint = context["task_checkpoint"]
+        reply = context["messages"][-1]["content"] if checkpoint else "".join(reply_parts)
+        checkpoint_run_id = checkpoint["run_id"] if checkpoint else None
+        done = _finish_stream(context, reply, _current_time(now), checkpoint_run_id)
+        history_saved = done["data"]["history_saved"]
+        yield done
     except GeneratorExit:
         status = "cancelled"
         raise
+    except (ConversationConflict, sqlite3.Error):
+        status = "storage_error"
+        yield _stream_storage_error()
     except Exception:
         status = "error"
         raise
@@ -367,7 +428,7 @@ def stream_message(
             duration_ms=round((monotonic() - started) * 1000, 2),
             reply_chars=len("".join(reply_parts)),
             history_saved=history_saved,
-            pending=active is not None,
+            pending=context["active"] is not None,
         )
 
 

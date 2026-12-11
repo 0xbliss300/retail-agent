@@ -26,6 +26,14 @@ class ChatRequest(BaseModel):
     thread_id: str | None = None
 
 
+class ResumeChatStreamRequest(BaseModel):
+    model_config = ConfigDict(extra="forbid", str_strip_whitespace=True)
+
+    session_id: str = Field(min_length=1)
+    thread_id: str = Field(min_length=1)
+    run_id: str = Field(min_length=1)
+
+
 class ConfirmRequest(BaseModel):
     model_config = ConfigDict(extra="forbid")
 

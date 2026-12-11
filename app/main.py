@@ -1,6 +1,7 @@
 """FastAPI 入口。"""
 
 import json
+from collections.abc import Iterable
 from datetime import UTC, datetime
 from pathlib import Path
 
@@ -22,6 +23,7 @@ from app.harness.conversation import (
     decide_confirmation,
     open_conversation,
     send_message,
+    stream_checkpointed_turn,
     stream_message,
 )
 from app.harness.recovery import describe_recovery
@@ -33,6 +35,7 @@ from app.schemas import (
     HealthResponse,
     RecoverRequest,
     RecoverResponse,
+    ResumeChatStreamRequest,
 )
 
 APP_VERSION = "0.1.0"
@@ -90,12 +93,26 @@ def _prepare_chat(request: ChatRequest, user_id: str, now: datetime) -> tuple[st
             },
         )
 
+    if context["task_checkpoint"] is not None:
+        raise HTTPException(
+            status_code=409,
+            detail={"error": "TASK_RESUME_REQUIRED", "message": "当前会话有待续跑的物流查询。"},
+        )
+
     return message, context
 
 
 def _sse(event: dict) -> str:
     data = json.dumps(event["data"], ensure_ascii=False)
     return f"event: {event['event']}\ndata: {data}\n\n"
+
+
+def _stream_response(events: Iterable[dict]) -> StreamingResponse:
+    return StreamingResponse(
+        (_sse(event) for event in events),
+        media_type="text/event-stream",
+        headers={"Cache-Control": "no-store", "X-Accel-Buffering": "no"},
+    )
 
 
 @app.get("/health", response_model=HealthResponse)
@@ -221,22 +238,21 @@ def chat_stream(request: ChatRequest, user_id: AuthenticatedUser) -> StreamingRe
     now = datetime.now(UTC)
     message, context = _prepare_chat(request, user_id, now)
     client = create_client()
+    return _stream_response(stream_message(context=context, message=message, client=client))
 
-    def events():
-        for event in stream_message(
-            context=context,
-            message=message,
-            client=client,
-        ):
-            yield _sse(event)
 
-    return StreamingResponse(
-        events(),
-        media_type="text/event-stream",
-        headers={
-            "Cache-Control": "no-store",
-            "X-Accel-Buffering": "no",
-        },
+@app.post("/chat/stream/resume")
+def resume_chat_stream(request: ResumeChatStreamRequest, user_id: AuthenticatedUser) -> StreamingResponse:
+    context = open_conversation(
+        user_id=user_id, session_id=request.session_id, thread_id=request.thread_id, now=datetime.now(UTC),
+    )
+    if context is not None:
+        checkpoint = context["task_checkpoint"] or {}
+        if request.run_id in (checkpoint.get("run_id"), context["completed_checkpoint_run_id"]):
+            return _stream_response(stream_checkpointed_turn(context=context, run_id=request.run_id))
+    raise HTTPException(
+        status_code=404,
+        detail={"error": "TASK_RUN_NOT_FOUND", "message": "当前会话没有这次可恢复的运行。"},
     )
 
 

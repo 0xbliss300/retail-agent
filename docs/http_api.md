@@ -5,6 +5,7 @@
 - `GET /health`：健康检查；
 - `POST /chat`：发送一条用户消息，一次性返回回复、会话编号和待确认操作；
 - `POST /chat/stream`：用 SSE 流式返回文本，结束时返回会话编号和待确认操作；
+- `POST /chat/stream/resume`：恢复按金额命中唯一订单后暂未完成的物流查询，或返回该次运行已保存的回复；
 - `POST /confirm`：显式批准或拒绝待确认操作，不调用模型。
 
 订单、退款、聊天、确认和恢复接口都从登录会话取得当前用户身份。首次使用时，
@@ -129,16 +130,17 @@ data: {"reply":"你当前有这些订单……","session_id":"sess_...","thread_
 | 事件 | 含义 |
 |---|---|
 | `token` | 模型文本增量；客户端按顺序拼接 |
+| `checkpoint` | 唯一订单已找到，且续跑所需的数据已保存。事件包含 `session_id`、`thread_id`、`run_id` |
 | `done` | 本轮结束，包含完整回复、会话编号、待确认操作和历史保存状态 |
-| `error` | 模型调用失败；HTTP 状态此时已经是 200，客户端应停止并提示错误 |
+| `error` | 流中止或暂停的原因。HTTP 状态此时已经是 200 |
 
 流式实现的边界：
 
-- 只流式输出文本。工具调用的参数会先完整缓冲，再执行工具，不会逐字输出工具参数。
+- 工具调用的参数会先完整缓冲，再执行工具。工具参数不属于 SSE 事件。
 - 如果模型先输出一段文字再调用工具，这段文字会先到达客户端，工具执行后继续输出后续文字。
 - 取消/退款仍先返回待确认摘要；`done.pending_action` 包含确认编号，确认和拒绝仍通过下一条对话消息表达。
 - 历史在本轮流结束后保存；`history_saved=false` 时按 `/chat` 的同样规则处理，不要重复提交业务操作。
-- 客户端中途断开时，服务端不保证保存本轮历史；已经提交的订单或退款不会因为断开而撤销。
+- 客户端收到 `checkpoint` 后断开，可以按下一节恢复。其他中途断开的流仍可能没有保存历史。已提交的订单或退款操作在断开后依然有效。
 - 当前不输出模型隐藏推理、工具参数增量，也不使用 WebSocket。
 
 启动服务后，在另一个终端运行流式演示：
@@ -155,6 +157,49 @@ conda run --no-capture-output -n retail-agent python -m scripts.demo_stream --me
 
 脚本会提示输入账号密码，登录后边接收边打印 `token`，最后打印 `done` 事件的完整 JSON。
 用 `--email demo2@retailops.local` 可选择第二个账号。
+
+### 流式物流查询断线后续跑
+
+明确按金额查物流时，如果首次工具调用找到了唯一一笔本人订单，服务端先提交 SQLite 检查点，再发送 `checkpoint`。连接正常时原请求继续查物流。断开后，客户端把 `checkpoint` 的 JSON 原样发给 `POST /chat/stream/resume`，并沿用原登录 Cookie。续跑直接查询已匹配订单的物流，返回 `token` 和 `done`。`done.reply` 是完整物流回复，可用于替换原流留下的文本。
+
+如果原连接已经保存最终回复，续跑请求直接返回该回复。同一会话最近一次可续跑结果在聊天记录的 10 分钟有效期内可获取，保存下一轮后过往运行编号即失效。编号不匹配、会话过期或账号不匹配时返回 `404 TASK_RUN_NOT_FOUND`。存在待续跑检查点时，向同一会话发送普通聊天消息会收到 `409 TASK_RESUME_REQUIRED`。
+
+如果原请求在保存检查点后耗尽执行预算，流会返回 `LOGISTICS_CONTINUATION_PAUSED` 并保留检查点。这时可用同一组编号续跑。
+
+按本页「启动」初始化并运行服务，已有数据库也可单独执行 `conda run -n retail-agent python -m app.storage.database` 应用迁移。下面的客户端收到检查点后关闭原连接，再通过同一个登录会话续跑。默认模拟数据中，89 元订单 `ORD-2002` 应返回运单 `MOCK2002001`。
+
+```python
+import json
+
+import httpx
+
+with httpx.Client(base_url="http://127.0.0.1:8000", timeout=120.0) as client:
+    client.post("/auth/login", json={
+        "email": "demo@retailops.local", "password": "demo1234",
+    }).raise_for_status()
+
+    checkpoint = None
+    with client.stream("POST", "/chat/stream", json={
+        "message": "帮我查 89 元那笔订单的物流",
+    }) as response:
+        response.raise_for_status()
+        lines = response.iter_lines()
+        for line in lines:
+            if line == "event: checkpoint":
+                checkpoint = json.loads(next(lines).removeprefix("data: "))
+                break
+
+    assert checkpoint is not None, "本轮没有命中可续跑的唯一订单"
+    resumed = client.post("/chat/stream/resume", json=checkpoint)
+    resumed.raise_for_status()
+    print(resumed.text)
+```
+
+离线验收用独立 SQLite 和离线模型，在物流调用之前模拟断开，并检查重连、重复请求、账号隔离和最终历史。
+
+```powershell
+conda run -n retail-agent python -m pytest tests/test_streaming.py -k unique_amount_logistics_resume
+```
 
 ## 高风险操作
 

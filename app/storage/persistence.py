@@ -158,6 +158,7 @@ def save_conversation(
                         pending_clarification_json = :pending_clarification_json,
                         logistics_candidate_order_ids_json = :logistics_candidate_order_ids_json,
                         task_checkpoint_json = :task_checkpoint_json,
+                        completed_checkpoint_run_id = :completed_checkpoint_run_id,
                         version = :version,
                         updated_at = :timestamp
                     WHERE user_id = :user_id
@@ -196,7 +197,7 @@ def load_conversation(
             """
             SELECT title, messages_json, cancel_selection_json, last_queried_order_id,
                    pending_clarification_json, logistics_candidate_order_ids_json,
-                   task_checkpoint_json, version, created_at, updated_at
+                   task_checkpoint_json, completed_checkpoint_run_id, version, created_at, updated_at
             FROM chat_threads
             WHERE user_id = ?
               AND session_id = ?

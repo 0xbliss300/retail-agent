@@ -206,6 +206,32 @@ def test_stream_elapsed_budget_skips_model_call(order_database, monkeypatch):
     assert events == [{"event": "token", "data": {"text": TIME_BUDGET_ANSWER}}]
 
 
+def test_stream_pauses_after_checkpoint_when_original_budget_expires(order_database, monkeypatch):
+    clock = FakeClock()
+    lookup = multi_call(1)
+    lookup.tool_calls[0].function.name = "find_orders_by_amount"
+    lookup.tool_calls[0].function.arguments = '{"paid_amount_cents":25900}'
+
+    def stream_lookup(client, messages, tools):
+        yield "message", lookup
+
+    monkeypatch.setattr("app.harness.runtime.stream_model", stream_lookup)
+    checkpoints = []
+    budget = ExecutionBudget(max_seconds=1, clock=clock)
+    events = stream_agent(
+        "帮我查 259 元那笔订单的物流", "USER-B", create_messages("测试"), None, now=NOW,
+        budget=budget, save_checkpoint=checkpoints.append,
+    )
+    assert next(events)["event"] == "checkpoint"
+    assert checkpoints[0]["order_id"] == "ORD-B1"
+
+    clock.value = 2
+    (error,) = list(events)
+    assert error["event"] == "error"
+    assert error["data"]["error"] == "LOGISTICS_CONTINUATION_PAUSED"
+    assert budget.tool_calls == 1
+
+
 @pytest.mark.parametrize("stream", [False, True], ids=["sync", "stream"])
 @pytest.mark.parametrize("scenario,dispatch_count", [
     ("late_model", 0),

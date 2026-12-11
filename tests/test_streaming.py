@@ -5,6 +5,7 @@ from datetime import datetime, timedelta
 from types import SimpleNamespace
 
 import pytest
+from anyio import Event, sleep_forever
 from fastapi.testclient import TestClient
 from openai.types.chat import ChatCompletionMessage
 
@@ -13,6 +14,7 @@ from app.agent.model_client import stream_model
 from app.business.service import check_cancel_eligibility
 from app.harness import tool_executor
 from app.storage import database, persistence, seed
+from scripts.demo_task_resume import offline_model, seed_demo_logistics
 
 
 def chunk(content=None, tool_calls=None):
@@ -90,6 +92,110 @@ def read_database(query, parameters=()):
         return [dict(row) for row in conn.execute(query, parameters)]
     finally:
         conn.close()
+
+
+@pytest.mark.parametrize("disconnect", [True, False])
+def test_unique_amount_logistics_resume(api_client, monkeypatch, tmp_path, login_demo, disconnect):
+    seed_demo_logistics()
+    trace_path = tmp_path / "stream-resume.jsonl"
+    monkeypatch.setenv("TRACE_ENABLED", "true")
+    monkeypatch.setenv("TRACE_PATH", str(trace_path))
+    question = "帮我查 129 元那笔订单的物流"
+
+    def stream_lookup(client, messages, tools, **kwargs):
+        if messages[-1]["role"] == "user":
+            yield "message", offline_model(client, messages, tools)
+        else:
+            yield "message", ChatCompletionMessage(role="assistant", content="没有续跑检查点。")
+
+    monkeypatch.setattr("app.harness.runtime.stream_model", stream_lookup)
+
+    async def drop_after_checkpoint(scope, receive, send):
+        if scope["type"] != "http":
+            await main.app(scope, receive, send)
+            return
+        scope = {**scope, "asgi": {**scope.get("asgi", {}), "spec_version": "2.0"}}
+        disconnected = Event()
+        request_complete = False
+
+        async def receive_disconnect():
+            nonlocal request_complete
+            if not request_complete:
+                message = await receive()
+                request_complete = not message.get("more_body", False)
+                return message
+            await disconnected.wait()
+            return {"type": "http.disconnect"}
+
+        async def send_until_checkpoint(message):
+            await send(message)
+            if message.get("body", b"").startswith(b"event: checkpoint\n"):
+                disconnected.set()
+                await sleep_forever()
+
+        await main.app(scope, receive_disconnect, send_until_checkpoint)
+        if disconnected.is_set():
+            # TestClient needs an EOF to expose the captured checkpoint.
+            await send({"type": "http.response.body", "body": b""})
+
+    if disconnect:
+        with TestClient(drop_after_checkpoint, cookies=api_client.cookies) as interrupted:
+            initial = interrupted.post("/chat/stream", json={"message": question})
+    else:
+        initial = api_client.post("/chat/stream", json={"message": question})
+    assert initial.status_code == 200
+    events = parse_sse(initial.text)
+    expected_events = ["checkpoint"] if disconnect else ["checkpoint", "token", "done"]
+    assert [name for name, _ in events] == expected_events
+    resume_key = events[0][1]
+    assert resume_key.keys() == {"session_id", "thread_id", "run_id"}
+    scope = {key: resume_key[key] for key in ("session_id", "thread_id")}
+
+    def observed_tools():
+        return [
+            event["tool"] for line in trace_path.read_text(encoding="utf-8").splitlines()
+            if (event := json.loads(line))["event"] == "tool.call" and event["run_id"] == resume_key["run_id"]
+        ]
+
+    before = persistence.load_conversation(user_id="USER-001", **scope)
+    if disconnect:
+        assert observed_tools() == ["find_orders_by_amount"]
+        assert before["task_checkpoint"]["order_id"] == "ORD-2001"
+        assert len(before["messages"]) == 1
+        assert api_client.post("/chat/stream", json={**scope, "message": question}).status_code == 409
+
+    with TestClient(main.app) as other_account:
+        login_demo(other_account, second=True)
+        assert other_account.post("/chat/stream/resume", json=resume_key).status_code == 404
+    wrong_run = {**resume_key, "run_id": "run_wrong"}
+    assert api_client.post("/chat/stream/resume", json=wrong_run).status_code == 404
+
+    def reject_model(*args, **kwargs):
+        pytest.fail("恢复检查点和返回已保存的回复都不需要创建模型客户端")
+
+    monkeypatch.setattr(main, "create_client", reject_model)
+    resumed = api_client.post("/chat/stream/resume", json=resume_key)
+    assert resumed.status_code == 200
+    resume_events = parse_sse(resumed.text)
+    assert [name for name, _ in resume_events] == ["token", "done"]
+    done = resume_events[-1][1]
+    assert done["history_saved"] is True
+    assert "MOCK2001001" in done["reply"]
+    if not disconnect:
+        assert done == events[-1][1]
+
+    saved = persistence.load_conversation(user_id="USER-001", **scope)
+    assert saved["task_checkpoint"] is None
+    assert saved["completed_checkpoint_run_id"] == resume_key["run_id"]
+    assert saved["version"] == 2
+    assert [entry["role"] for entry in saved["messages"]] == [
+        "system", "user", "assistant", "tool", "assistant", "tool", "assistant",
+    ]
+    assert saved["messages"][-1]["content"] == done["reply"]
+    repeated = api_client.post("/chat/stream/resume", json=resume_key)
+    assert parse_sse(repeated.text) == resume_events
+    assert persistence.load_conversation(user_id="USER-001", **scope) == saved
+    assert observed_tools() == ["find_orders_by_amount", "get_logistics"]
 
 
 def cancel_load_call():

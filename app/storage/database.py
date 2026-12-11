@@ -483,6 +483,8 @@ def migrate_chat_threads(conn: sqlite3.Connection) -> None:
         conn.execute("ALTER TABLE chat_threads ADD COLUMN pending_clarification_json TEXT")
     if "task_checkpoint_json" not in columns:
         conn.execute("ALTER TABLE chat_threads ADD COLUMN task_checkpoint_json TEXT")
+    if "completed_checkpoint_run_id" not in columns:
+        conn.execute("ALTER TABLE chat_threads ADD COLUMN completed_checkpoint_run_id TEXT")
     if "logistics_candidate_order_ids_json" not in columns:
         conn.execute("ALTER TABLE chat_threads ADD COLUMN logistics_candidate_order_ids_json TEXT")
 
