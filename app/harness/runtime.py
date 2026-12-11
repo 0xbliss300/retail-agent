@@ -8,7 +8,7 @@
 
 import json
 import os
-from collections.abc import Generator
+from collections.abc import Callable, Generator
 from dataclasses import dataclass
 from datetime import UTC, datetime
 from functools import partial
@@ -16,8 +16,14 @@ from time import monotonic
 from types import SimpleNamespace
 from uuid import uuid4
 
+from openai import APIError
+
 from app.agent.confirmation_intent import classify_confirmation_intent, confirmation_command
-from app.agent.logistics_intent import logistics_query_order_id
+from app.agent.logistics_intent import (
+    logistics_query_amount_cents,
+    logistics_query_candidate_number,
+    logistics_query_order_id,
+)
 from app.agent.model_client import request_model, stream_model
 from app.agent.prompts import PENDING_QUESTION_PROMPT
 from app.agent.refund_intent import asks_refund_eligibility
@@ -74,6 +80,12 @@ LOAD_TOOL_SCHEMA = {
     },
 }
 CONTEXT_BUDGET_ANSWER = "本轮上下文超出处理上限。请缩短输入，或把查询分成几次再试。"
+STEP_BUDGET_ANSWER = "本轮已达到执行步数上限，暂未能汇总结果。"
+STEP_SUMMARY_PROMPT = (
+    "本轮工具执行已结束。请直接回答用户的问题，仅依据本轮已返回的工具结果。"
+    "如有尚未查询、尚未完成或无法确认的事项，请明确指出。"
+    "查过但暂无物流记录的订单应说明暂无记录。不要猜测结果或承诺继续执行。"
+)
 
 
 @dataclass
@@ -83,6 +95,7 @@ class ConversationState:
     cancel_selection: dict | None = None
     last_queried_order_id: str | None = None
     pending_clarification: dict | None = None
+    logistics_candidate_order_ids: list[str] | None = None
 
     def discard_finished_clarification(self, active: dict | None) -> None:
         clarification = self.pending_clarification
@@ -142,9 +155,13 @@ def _order_lookup_answer(result: dict) -> str:
         )
 
     candidates = "\n".join(
-        f"- {order['order_id']}（付款时间：{order['paid_at'] or '未记录'}）" for order in orders
+        f"{index}. {order['order_id']}（付款时间：{order['paid_at'] or '未记录'}）"
+        for index, order in enumerate(orders, start=1)
     )
-    answer = f"实付{amount}的订单候选如下。请选择要查询物流的订单号。\n{candidates}"
+    answer = (
+        f"实付{amount}的订单候选如下。请选择要查询物流的订单号，"
+        f"也可以说“查第一笔的物流”。\n{candidates}"
+    )
     if result["has_more"]:
         answer += "\n还有其他候选，你也可以说“看更多”。"
     return answer
@@ -398,6 +415,11 @@ def _emit_answer(messages: list, answer: str, *, stream: bool):
         yield _token_event(answer)
 
 
+def _duration_budget_answer(budget: ExecutionBudget, trace_id: str, step: int) -> str:
+    emit_trace("budget.exceeded", run_id=trace_id, step=step, kind="duration", **budget.snapshot())
+    return TIME_BUDGET_ANSWER
+
+
 def _automatic_tool(
     call_tool, name: str, args: dict, budget: ExecutionBudget, trace_id: str,
     *, messages: list | None = None, **context,
@@ -443,6 +465,34 @@ def _logistics_answer(result: dict, order_id: str, state: ConversationState) -> 
         return f"{shipment}\n暂无轨迹。"
     latest = logistics["events"][-1]
     return f"{shipment}\n最新轨迹：{latest['occurred_at']} {latest['description']}"
+
+
+def _query_logistics(
+    call_tool, order_id: str, budget: ExecutionBudget, trace_id: str,
+    messages: list, state: ConversationState,
+) -> str:
+    result = _automatic_tool(
+        call_tool, "get_logistics", {"order_id": order_id}, budget, trace_id, messages=messages,
+    )
+    return _logistics_answer(result, order_id, state)
+
+
+def resume_logistics_checkpoint(
+    checkpoint: dict, *, user_id: str, session_id: str, thread_id: str,
+    messages: list, state: ConversationState,
+) -> str:
+    """恢复金额查询已选定的订单，并通过现有工具重新校验订单归属。"""
+    trace_id = checkpoint["run_id"]
+    order_id = checkpoint["order_id"]
+    call_tool = partial(
+        execute_tool, user_id=user_id, session_id=session_id, thread_id=thread_id, trace_id=trace_id,
+    )
+    budget = ExecutionBudget()
+    budget.consume_tool()  # 金额查询已占用一个工具调用额度。
+    messages.extend(checkpoint["messages"])
+    answer = _query_logistics(call_tool, order_id, budget, trace_id, messages, state)
+    messages.append({"role": "assistant", "content": answer})
+    return answer
 
 
 def _cancel_target(call_tool, lookup: dict, order_id: str, budget: ExecutionBudget, trace_id: str) -> str:
@@ -523,6 +573,7 @@ def _execute(
     budget: ExecutionBudget,
     state: ConversationState,
     stream: bool,
+    save_checkpoint: Callable[[dict], None] | None = None,
 ) -> Generator[dict, None, str]:
     """唯一的执行内核；``stream`` 只决定输出通道，不改变任何执行规则。"""
     user_index = len(messages)
@@ -563,6 +614,7 @@ def _execute(
         now=current_time, trace_id=trace_id, pending_question=pending_question,
     )
     if state.cancel_selection is not None:
+        state.logistics_candidate_order_ids = None
         answer, state.cancel_selection = _continue_cancel_selection(
             user_message, state.cancel_selection, call_tool, budget, trace_id,
         )
@@ -587,12 +639,23 @@ def _execute(
         return SCOPE_REFUSAL
 
     if not pending_question and (order_id := logistics_query_order_id(user_message)):
-        result = _automatic_tool(
-            call_tool, "get_logistics", {"order_id": order_id}, budget, trace_id, messages=messages,
-        )
-        answer = _logistics_answer(result, order_id, state)
+        answer = _query_logistics(call_tool, order_id, budget, trace_id, messages, state)
         yield from _emit_answer(messages, answer, stream=stream)
         return answer
+
+    if not pending_question:
+        candidates = state.logistics_candidate_order_ids
+        candidate_number = logistics_query_candidate_number(user_message, has_candidates=bool(candidates))
+        if candidate_number is not None:
+            if not candidates:
+                answer = "当前没有可按序号查询的物流候选。请提供订单号，或重新按实付金额查找订单。"
+            elif not 1 <= candidate_number <= len(candidates):
+                answer = f"当前候选列表只有 {len(candidates)} 笔。请回复列表中的序号或订单号。"
+            else:
+                order_id = candidates[candidate_number - 1]
+                answer = _query_logistics(call_tool, order_id, budget, trace_id, messages, state)
+            yield from _emit_answer(messages, answer, stream=stream)
+            return answer
 
     amount_cents = None if pending_question else cancel_amount_cents(user_message)
     if amount_cents is not None:
@@ -605,6 +668,7 @@ def _execute(
         return answer
 
     logistics_order_id = None
+    checkpoint_amount = logistics_query_amount_cents(user_message) if save_checkpoint else None
     looked_up_order = False
     previous_user_message = next((
         messages[index]["content"] for index in range(user_index - 1, -1, -1)
@@ -623,19 +687,21 @@ def _execute(
     else:
         exposed_tools = BASE_MODEL_TOOLS
     max_context_bytes = int(os.environ.get("AGENT_CONTEXT_MAX_BYTES", MAX_CONTEXT_BYTES))
-    buffer_tool_turns = pending_question or cancel_requested
-    for step in range(max_steps):
+    for step in range(max_steps + 1):
+        summary_only = step == max_steps
         if budget.expired():
-            answer = TIME_BUDGET_ANSWER
-            emit_trace(
-                "budget.exceeded",
-                run_id=trace_id,
-                step=step,
-                kind="duration",
-                **budget.snapshot(),
-            )
+            answer = _duration_budget_answer(budget, trace_id, step)
             yield from _emit_answer(messages, answer, stream=stream)
             return answer
+
+        tools = [] if summary_only else exposed_tools
+        system_addendum = PENDING_QUESTION_PROMPT if pending_question else None
+        if summary_only:
+            emit_trace("budget.exceeded", run_id=trace_id, step=step, kind="steps", **budget.snapshot())
+            system_addendum = (
+                f"{PENDING_QUESTION_PROMPT}\n\n{STEP_SUMMARY_PROMPT}"
+                if pending_question else STEP_SUMMARY_PROMPT
+            )
 
         model_messages = (
             _pending_question_messages(messages, user_index, active, turn_start_order_id)
@@ -644,10 +710,10 @@ def _execute(
         try:
             window, context_stats = build_context(
                 model_messages,
-                exposed_tools,
+                tools,
                 user_index=user_index,
                 last_queried_order_id=None if pending_question else turn_start_order_id,
-                system_addendum=PENDING_QUESTION_PROMPT if pending_question else None,
+                system_addendum=system_addendum,
                 max_bytes=max_context_bytes,
             )
         except ContextBudgetExceeded as exc:
@@ -660,7 +726,15 @@ def _execute(
 
         if context_stats["dropped"] or context_stats["truncated"]:
             emit_trace("context.trimmed", run_id=trace_id, step=step, **context_stats)
-        allowed_tools = frozenset(tool["function"]["name"] for tool in exposed_tools)
+        allowed_tools = frozenset(tool["function"]["name"] for tool in tools)
+        model_options = {}
+        if summary_only:
+            remaining_seconds = budget.remaining_seconds()
+            if remaining_seconds <= 0:
+                answer = _duration_budget_answer(budget, trace_id, step)
+                yield from _emit_answer(messages, answer, stream=stream)
+                return answer
+            model_options["timeout"] = remaining_seconds
         emit_trace(
             "model.start", run_id=trace_id, step=step, message_count=len(window),
             request_bytes=context_stats["request_bytes"], available_tool_count=len(allowed_tools),
@@ -669,9 +743,10 @@ def _execute(
         model_status = "ok"
         message = None
         streamed_parts: list[str] = []
+        buffer_tool_turns = pending_question or cancel_requested or summary_only
         try:
             if stream:
-                for kind, value in stream_model(client, window, exposed_tools):
+                for kind, value in stream_model(client, window, tools, **model_options):
                     if kind == "token":
                         streamed_parts.append(value)
                         if not buffer_tool_turns:
@@ -679,10 +754,14 @@ def _execute(
                     elif kind == "message":
                         message = value
             else:
-                message = request_model(client, window, exposed_tools)
+                message = request_model(client, window, tools, **model_options)
         except GeneratorExit:
             model_status = "cancelled"
             raise
+        except APIError:
+            model_status = "error"
+            if not summary_only:
+                raise
         except Exception:
             model_status = "error"
             raise
@@ -696,6 +775,16 @@ def _execute(
                 tool_call_count=len(message.tool_calls or []) if message else 0,
                 token_chars=sum(len(part) for part in streamed_parts),
             )
+
+        if summary_only:
+            if budget.expired():
+                answer = _duration_budget_answer(budget, trace_id, step)
+            elif message and message.content and message.content.strip() and not message.tool_calls:
+                answer = message.content
+            else:
+                break
+            yield from _emit_answer(messages, answer, stream=stream)
+            return answer
 
         if stream and message is None:
             raise RuntimeError("流式模型没有返回完整消息")
@@ -721,7 +810,7 @@ def _execute(
             return answer
 
         awaiting = None
-        order_lookup_answer = None
+        logistics_lookup = None
         cancel_lookup = None
         tool_results = []
         budget_stop = None
@@ -738,7 +827,7 @@ def _execute(
             elif awaiting is not None:
                 # 给每个 tool_call 补齐结果，但不继续执行同一批的后续动作。
                 result = {"ok": False, "error": "AWAITING_CONFIRMATION"}
-            elif order_lookup_answer is not None or cancel_lookup is not None:
+            elif logistics_lookup is not None or cancel_lookup is not None:
                 result = {"ok": False, "error": "ORDER_SELECTION_REQUIRED"}
             elif tool_call.function.name in allowed_tools and (
                 (looking_up_order and tool_call.function.name == "get_logistics")
@@ -767,6 +856,8 @@ def _execute(
                         order = result.get("order", {}) if name == "get_order" else result
                         if order_id := order.get("order_id"):
                             state.last_queried_order_id = order_id
+                    elif name in {"list_orders", "list_refunds", "list_refund_eligibility"}:
+                        state.logistics_candidate_order_ids = None
                 if result.get("status") == "awaiting_confirmation":
                     awaiting = result
                 if tool_call.function.name == "find_orders_by_amount" and result.get("ok"):
@@ -774,9 +865,10 @@ def _execute(
                     if "cancel_reason" in result:
                         cancel_lookup = result
                     elif result["offset"] == 0 and len(orders) == 1 and not result["has_more"]:
+                        state.logistics_candidate_order_ids = None
                         logistics_order_id = orders[0]["order_id"]
                     else:
-                        order_lookup_answer = _order_lookup_answer(result)
+                        logistics_lookup = result
             tool_results.append(result)
             messages.append(
                 {
@@ -785,6 +877,20 @@ def _execute(
                     "content": json.dumps(result, ensure_ascii=False),
                 }
             )
+
+        if (
+            save_checkpoint is not None and step == 0 and not pending_question
+            and checkpoint_amount is not None and logistics_order_id is not None
+            and len(tool_results) == 1 and tool_results[0]["paid_amount_cents"] == checkpoint_amount
+        ):
+            save_checkpoint({
+                "run_id": trace_id,
+                "order_id": logistics_order_id,
+                "messages": messages[user_index:],
+            })
+            answer = _query_logistics(call_tool, logistics_order_id, budget, trace_id, messages, state)
+            yield from _emit_answer(messages, answer, stream=stream)
+            return answer
 
         if budget_stop is not None:
             answer = TIME_BUDGET_ANSWER if budget_stop == "duration" else TOOL_BUDGET_ANSWER
@@ -810,9 +916,13 @@ def _execute(
             yield from _emit_answer(messages, answer, stream=stream)
             return answer
 
-        if order_lookup_answer is not None:
-            yield from _emit_answer(messages, order_lookup_answer, stream=stream)
-            return order_lookup_answer
+        if logistics_lookup is not None:
+            orders = logistics_lookup["orders"]
+            if orders or logistics_lookup["offset"] == 0:
+                state.logistics_candidate_order_ids = [order["order_id"] for order in orders] or None
+            answer = _order_lookup_answer(logistics_lookup)
+            yield from _emit_answer(messages, answer, stream=stream)
+            return answer
 
         if pending_question and all(
             result.get("error") == PENDING_TOOL_NOT_ALLOWED for result in tool_results
@@ -826,9 +936,8 @@ def _execute(
             yield from _emit_answer(messages, failure_answer, stream=stream)
             return failure_answer
 
-    answer = "已达到本次执行的步数上限，请稍后重试。"
-    yield from _emit_answer(messages, answer, stream=stream)
-    return answer
+    yield from _emit_answer(messages, STEP_BUDGET_ANSWER, stream=stream)
+    return STEP_BUDGET_ANSWER
 
 
 def run_agent(
@@ -844,6 +953,7 @@ def run_agent(
     trace_id: str | None = None,
     budget: ExecutionBudget | None = None,
     state: ConversationState | None = None,
+    save_checkpoint: Callable[[dict], None] | None = None,
 ) -> str:
     """非流式入口：驱动同一个内核，取回最终回复。"""
     if max_steps < 1:
@@ -861,6 +971,7 @@ def run_agent(
         budget=budget or ExecutionBudget(),
         state=state if state is not None else ConversationState(),
         stream=False,
+        save_checkpoint=save_checkpoint,
     )
     try:
         while True:

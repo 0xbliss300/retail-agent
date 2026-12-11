@@ -172,6 +172,49 @@ def test_chat_stream_outputs_tokens_and_saves_history(api_client, monkeypatch):
     assert json.loads(rows[0]["messages_json"])[-1]["content"] == "你好"
 
 
+def test_chat_stream_summarizes_logistics_at_step_limit(api_client, monkeypatch):
+    seed.seed_orders()
+    seed.seed_logistics()
+    calls = iter([
+        ("list_orders", {}),
+        ("get_logistics", {"order_id": "ORD-2001"}),
+        ("get_logistics", {"order_id": "ORD-2002"}),
+        ("get_logistics", {"order_id": "ORD-2003"}),
+    ])
+    summary = "ORD-2002 有模拟物流记录，ORD-2001 和 ORD-2003 暂无物流记录。"
+
+    def fake_stream(client, messages, tools, **kwargs):
+        if tools:
+            name, arguments = next(calls)
+            yield "message", ChatCompletionMessage(role="assistant", tool_calls=[{
+                "id": f"call_{arguments.get('order_id', name)}",
+                "type": "function",
+                "function": {"name": name, "arguments": json.dumps(arguments)},
+            }])
+            return
+
+        result_messages = [message for message in messages if message["role"] == "tool"]
+        results = [json.loads(message["content"]) for message in result_messages[1:]]
+        assert [(result["order_id"], result["logistics"] is not None) for result in results] == [
+            ("ORD-2001", False), ("ORD-2002", True), ("ORD-2003", False),
+        ]
+        yield "token", summary
+        yield "message", ChatCompletionMessage(role="assistant", content=summary)
+
+    monkeypatch.setattr("app.harness.runtime.stream_model", fake_stream)
+    response = api_client.post("/chat/stream", json={"message": "我的订单到哪里了？"})
+
+    assert response.status_code == 200
+    events = parse_sse(response.text)
+    done = next(data for event, data in events if event == "done")
+    assert "".join(data["text"] for event, data in events if event == "token") == done["reply"] == summary
+    history = persistence.load_conversation(
+        user_id="USER-001", session_id=done["session_id"], thread_id=done["thread_id"],
+    )["messages"]
+    assert len([message for message in history if message["role"] == "tool"]) == 4
+    assert history[-1] == {"role": "assistant", "content": summary}
+
+
 @pytest.mark.parametrize("endpoint,outcome", [
     ("/chat/stream", "success"),
     ("/chat/stream", "timeout"),

@@ -467,6 +467,7 @@ def migrate_chat_threads(conn: sqlite3.Connection) -> None:
             cancel_selection_json TEXT,
             last_queried_order_id TEXT,
             pending_clarification_json TEXT,
+            logistics_candidate_order_ids_json TEXT,
             version INTEGER NOT NULL CHECK (version >= 1),
             created_at TEXT NOT NULL,
             updated_at TEXT NOT NULL,
@@ -480,6 +481,10 @@ def migrate_chat_threads(conn: sqlite3.Connection) -> None:
         conn.execute("ALTER TABLE chat_threads ADD COLUMN last_queried_order_id TEXT")
     if "pending_clarification_json" not in columns:
         conn.execute("ALTER TABLE chat_threads ADD COLUMN pending_clarification_json TEXT")
+    if "task_checkpoint_json" not in columns:
+        conn.execute("ALTER TABLE chat_threads ADD COLUMN task_checkpoint_json TEXT")
+    if "logistics_candidate_order_ids_json" not in columns:
+        conn.execute("ALTER TABLE chat_threads ADD COLUMN logistics_candidate_order_ids_json TEXT")
 
 
 if __name__ == "__main__":

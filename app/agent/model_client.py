@@ -19,23 +19,27 @@ def create_client() -> OpenAI:
     )
 
 
-def request_model(client: OpenAI, messages: list, tools: list):
+def request_model(client: OpenAI, messages: list, tools: list, *, timeout: float | None = None):
     """只请求一次模型；是否调用工具由运行时处理。"""
+    if timeout is not None:
+        client = client.with_options(timeout=timeout, max_retries=0)
     response = client.chat.completions.create(
         model=os.environ["LLM_MODEL"],
         messages=messages,
-        tools=tools,
+        **({"tools": tools} if tools else {}),
     )
     return response.choices[0].message
 
 
-def stream_model(client: OpenAI, messages: list, tools: list):
+def stream_model(client: OpenAI, messages: list, tools: list, *, timeout: float | None = None):
     """流式请求模型：逐段产出文本，最后产出完整消息。"""
+    if timeout is not None:
+        client = client.with_options(timeout=timeout, max_retries=0)
     response = client.chat.completions.create(
         model=os.environ["LLM_MODEL"],
         messages=messages,
-        tools=tools,
         stream=True,
+        **({"tools": tools} if tools else {}),
     )
 
     content_parts: list[str] = []

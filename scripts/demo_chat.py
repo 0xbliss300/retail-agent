@@ -1,4 +1,4 @@
-"""本地聊天入口：按标题恢复历史对话，并处理待确认的退款操作。"""
+"""本地聊天入口：恢复历史、待确认操作和未完成的物流查询。"""
 
 import argparse
 import sqlite3
@@ -11,7 +11,8 @@ from app.harness.confirmation import (
     list_resumable_confirmations,
     load_active_confirmation,
 )
-from app.harness.runtime import ConversationState, create_messages, run_agent
+from app.harness.conversation import resume_checkpointed_turn, run_checkpointed_turn
+from app.harness.runtime import ConversationState, create_messages
 from app.storage.persistence import (
     ConversationConflict,
     list_conversations,
@@ -41,6 +42,7 @@ def choose_conversation(user_id: str) -> dict | None:
             "thread_id": operation["thread_id"],
             "title": history["title"] if history is not None else operation["summary"],
             "pending": operation,
+            "has_task_checkpoint": history is not None and history["has_task_checkpoint"],
         })
     records.extend({**history, "pending": None} for history in histories.values())
     if not records:
@@ -52,6 +54,8 @@ def choose_conversation(user_id: str) -> dict | None:
         marker = ""
         if operation is not None:
             marker = " [待确认取消]" if operation["tool"] == "cancel_order" else " [待确认退款]"
+        if record["has_task_checkpoint"]:
+            marker += " [待续跑]"
         print(f"{number}. {record['title']}{marker}")
         if operation is not None:
             if record["title"] != operation["summary"]:
@@ -75,6 +79,45 @@ def choose_conversation(user_id: str) -> dict | None:
         if 1 <= index <= len(records):
             return records[index - 1]
         print("请选择列表中的有效序号。")
+
+
+def _show_and_save(context: dict, answer: str) -> bool:
+    print("\n助手：", answer)
+    scope = {key: context[key] for key in ("user_id", "session_id", "thread_id")}
+    state = context["state"]
+    checkpoint = context["task_checkpoint"]
+
+    # 业务操作可能已经提交；历史保存失败不能导致业务重试。
+    try:
+        current = datetime.now(UTC)
+        if state.pending_clarification is not None:
+            state.discard_finished_clarification(load_active_confirmation(**scope, now=current))
+        context["version"] = save_conversation(
+            **scope,
+            messages=context["messages"],
+            now=current,
+            expected_version=context["version"],
+            cancel_selection=state.cancel_selection,
+            last_queried_order_id=state.last_queried_order_id,
+            pending_clarification=state.pending_clarification,
+            logistics_candidate_order_ids=state.logistics_candidate_order_ids,
+            completed_checkpoint_run_id=checkpoint["run_id"] if checkpoint else None,
+        )
+        context["task_checkpoint"] = None
+        return True
+    except ConversationConflict:
+        print(
+            "本轮历史未保存：对话已被其他窗口更新。"
+            "当前聊天已停止，请重新打开。"
+            "已执行的业务操作不会因此撤销。"
+        )
+    except (sqlite3.Error, ValueError, TypeError):
+        print(
+            "本轮历史未保存，当前聊天已停止。"
+            "请保留上方业务结果，并通过查询核对申请状态。"
+            "请勿因历史保存失败而重复发起业务操作。"
+        )
+    return False
 
 
 def main(argv: list[str] | None = None):
@@ -150,8 +193,10 @@ def main(argv: list[str] | None = None):
             cancel_selection=snapshot["cancel_selection"],
             last_queried_order_id=snapshot["last_queried_order_id"],
             pending_clarification=snapshot["pending_clarification"],
+            logistics_candidate_order_ids=snapshot["logistics_candidate_order_ids"],
         )
-        print("已加载之前保存的对话消息。")
+        if len(messages) > 1:
+            print("已加载之前保存的对话消息。")
     if active is not None:
         is_cancel = active["tool"] == "cancel_order"
         print("已恢复待确认的取消操作。" if is_cancel else "已恢复待确认的退款操作。")
@@ -160,9 +205,21 @@ def main(argv: list[str] | None = None):
         print(f"有效期至：{active['expires_at']}")
         print("你可以确认取消，或拒绝本次操作。" if is_cancel else "你可以确认提交，或拒绝本次申请。")
 
-    client = create_client()
+    context.update(
+        messages=messages,
+        state=state,
+        version=version,
+        task_checkpoint=snapshot["task_checkpoint"] if snapshot is not None else None,
+    )
     print("订单助手已启动，可确认或拒绝待确认操作，输入 exit 退出。")
+    if context["task_checkpoint"] is not None:
+        question = context["task_checkpoint"]["messages"][0]["content"]
+        print(f"正在继续上次的物流查询：{question}")
+        if not _show_and_save(context, resume_checkpointed_turn(context=context)):
+            return
 
+    client = None
+    client_ready = False
     while True:
         try:
             question = input("\n你：").strip()
@@ -175,44 +232,15 @@ def main(argv: list[str] | None = None):
         if not question:
             continue
 
-        answer = run_agent(
-            question,
-            user_id,
-            messages,
-            client,
-            session_id=session_id,
-            thread_id=thread_id,
-            state=state,
-        )
-        print("\n助手：", answer)
-
-        # 业务操作可能已经提交；历史保存失败不能导致业务重试。
+        if not client_ready:
+            client = create_client()
+            client_ready = True
         try:
-            current = datetime.now(UTC)
-            if state.pending_clarification is not None:
-                state.discard_finished_clarification(load_active_confirmation(**context, now=current))
-            version = save_conversation(
-                **context,
-                messages=messages,
-                now=current,
-                expected_version=version,
-                cancel_selection=state.cancel_selection,
-                last_queried_order_id=state.last_queried_order_id,
-                pending_clarification=state.pending_clarification,
-            )
-        except ConversationConflict:
-            print(
-                "本轮历史未保存：对话已被其他窗口更新。"
-                "当前聊天已停止，请重新打开。"
-                "已执行的业务操作不会因此撤销。"
-            )
+            answer = run_checkpointed_turn(context=context, message=question, client=client)
+        except (ConversationConflict, sqlite3.Error):
+            print("无法保存本轮任务检查点，当前聊天已停止，请重新打开对话。")
             break
-        except (sqlite3.Error, ValueError, TypeError):
-            print(
-                "本轮历史未保存，当前聊天已停止。"
-                "请保留上方业务结果，并通过查询核对申请状态。"
-                "请勿因历史保存失败而重复发起业务操作。"
-            )
+        if not _show_and_save(context, answer):
             break
 
 

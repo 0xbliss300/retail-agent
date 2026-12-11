@@ -1,6 +1,7 @@
 """模型窗口预算、完整轮次和跨轮订单指代。"""
 
 import json
+from contextlib import closing
 from copy import deepcopy
 from datetime import UTC, datetime
 
@@ -13,7 +14,7 @@ from app.harness.context import (
     TRUNCATED_SUFFIX,
     build_context,
 )
-from app.harness.conversation import new_conversation, open_conversation, send_message
+from app.harness.conversation import new_conversation, open_conversation, send_message, stream_message
 from app.harness.runtime import CONTEXT_BUDGET_ANSWER, run_agent, stream_agent
 from app.storage import database, seed
 
@@ -228,3 +229,90 @@ def test_restored_conversation_queries_logistics_after_order_turn_is_dropped(tmp
     assert restored["messages"][1]["content"] == first_question
     assert restored["messages"][-4]["content"] == followup
     assert order_snapshot not in restored["messages"][0]["content"]
+
+
+def test_restored_logistics_candidates_survive_context_trim(tmp_path, monkeypatch):
+    monkeypatch.setattr(database, "DB_PATH", tmp_path / "retail.db")
+    monkeypatch.delenv("AGENT_CONTEXT_MAX_BYTES", raising=False)
+    database.init_db()
+    seed.seed_orders()
+    seed.seed_logistics()
+    with closing(database.get_connection()) as conn, conn:
+        conn.execute("UPDATE orders SET paid_amount_cents = 8900 WHERE order_id = 'ORD-2001'")
+
+    first_question = "帮我查 89 元那笔订单的物流"
+    rerun_question = "再帮我查 1 元那笔订单的物流"
+    followup = "查刚才列表第二笔的物流"
+    lookup_id = "call_find_orders"
+    policy_question = "退款政策是什么？"
+    policy_id = "call_get_policy"
+    saw_trimmed_window = False
+
+    def tool_call(call_id, name, arguments):
+        return ChatCompletionMessage(role="assistant", tool_calls=[{
+            "id": call_id, "type": "function",
+            "function": {"name": name, "arguments": json.dumps(arguments)},
+        }])
+
+    def fake_request_model(client, messages, tools):
+        nonlocal saw_trimmed_window
+        question = next(message["content"] for message in reversed(messages) if message["role"] == "user")
+        if question == first_question:
+            return tool_call(lookup_id, "find_orders_by_amount", {"paid_amount_cents": 8900})
+        if question == rerun_question:
+            return tool_call(lookup_id, "find_orders_by_amount", {"paid_amount_cents": 100})
+        assert question == policy_question, "明确引用候选序号时不需要模型"
+        if all("ORD-2002" not in (message.get("content") or "") for message in messages):
+            assert all(message.get("tool_call_id") != lookup_id for message in messages)
+            assert all(message.get("content") != first_question for message in messages)
+            saw_trimmed_window = True
+        if messages[-1]["role"] == "user":
+            return tool_call(policy_id, "get_policy", {"topic": "refund"})
+        return ChatCompletionMessage(role="assistant", content=json.loads(messages[-1]["content"])["policy"])
+
+    monkeypatch.setattr("app.harness.runtime.request_model", fake_request_model)
+    context = new_conversation(user_id="USER-001")
+    first = send_message(context=context, message=first_question, client=None, now=NOW)
+    assert first["history_saved"]
+    assert "1. ORD-2001" in first["reply"] and "2. ORD-2002" in first["reply"]
+    for _ in range(12):
+        assert send_message(context=context, message=policy_question, client=None, now=NOW)["history_saved"]
+    assert saw_trimmed_window
+
+    restored = open_conversation(
+        user_id="USER-001", session_id=context["session_id"], thread_id=context["thread_id"], now=NOW,
+    )
+    assert restored["state"].logistics_candidate_order_ids == ["ORD-2001", "ORD-2002"]
+    assert restored["messages"][1]["content"] == first_question
+
+    with closing(database.get_connection()) as conn, conn:
+        conn.execute("""
+            INSERT INTO logistics_events (event_id, order_id, user_id, occurred_at, description)
+            VALUES ('new_event', 'ORD-2002', 'USER-001', '2026-11-03T09:00:00+00:00', '模拟：已送达')
+        """)
+
+    before_followup = len(restored["messages"])
+    events = list(stream_message(context=restored, message=followup, client=None, now=NOW))
+    assert events[-1]["event"] == "done"
+    assert events[-1]["data"]["history_saved"]
+    assert "MOCK2002001" in events[-1]["data"]["reply"]
+    assert "模拟：已送达" in events[-1]["data"]["reply"]
+    user, call, result, answer = restored["messages"][before_followup:]
+    assert user["content"] == followup and answer["content"] == events[-1]["data"]["reply"]
+    assert len(call["tool_calls"]) == 1
+    function = call["tool_calls"][0]["function"]
+    assert function["name"] == "get_logistics"
+    assert json.loads(function["arguments"]) == {"order_id": "ORD-2002"}
+    assert json.loads(result["content"])["order_id"] == "ORD-2002"
+
+    for chat, question, expected in [
+        (restored, "查刚才列表第三笔的物流", "只有 2 笔"),
+        (new_conversation(user_id="USER-001"), followup, "没有可按序号查询的物流候选"),
+    ]:
+        previous_count = len(chat["messages"])
+        result = send_message(context=chat, message=question, client=None, now=NOW)
+        assert expected in result["reply"]
+        assert [message["role"] for message in chat["messages"][previous_count:]] == ["user", "assistant"]
+
+    assert send_message(context=restored, message=rerun_question, client=None, now=NOW)["history_saved"]
+    assert restored["state"].logistics_candidate_order_ids is None
