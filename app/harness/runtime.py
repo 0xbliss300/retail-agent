@@ -9,6 +9,7 @@
 import json
 import os
 from collections.abc import Callable, Generator
+from copy import deepcopy
 from dataclasses import dataclass
 from datetime import UTC, datetime
 from functools import partial
@@ -18,15 +19,19 @@ from uuid import uuid4
 
 from openai import APIError
 
-from app.agent.confirmation_intent import classify_confirmation_intent, confirmation_command
+from app.agent.confirmation_intent import (
+    APPROVAL_COMMANDS,
+    classify_confirmation_intent,
+    confirmation_command,
+    targeted_approval,
+)
 from app.agent.logistics_intent import (
     logistics_query_amount_cents,
     logistics_query_candidate_number,
     logistics_query_order_id,
 )
 from app.agent.model_client import request_model, stream_model
-from app.agent.prompts import PENDING_QUESTION_PROMPT
-from app.agent.refund_intent import asks_refund_eligibility
+from app.agent.prompts import PENDING_QUESTION_PROMPT, READ_ONLY_PROMPT
 from app.agent.scope import SCOPE_REFUSAL, off_topic_reason
 from app.business.service import (
     approve_cancel_confirmation,
@@ -40,32 +45,38 @@ from app.harness.budget import (
     TOOL_BUDGET_ANSWER,
     ExecutionBudget,
 )
-from app.harness.confirmation import load_active_confirmation, reject_confirmation
+from app.harness.confirmation import load_active_confirmation, note_order_switch, reject_confirmation
 from app.harness.context import MAX_CONTEXT_BYTES, ContextBudgetExceeded, build_context
 from app.harness.order_selection import (
     asks_cancel_eligibility,
     cancel_amount_cents,
+    mentions_other_order,
     order_reference,
-    requests_order_cancellation,
-    requires_cancel_lookup,
     selected_order,
 )
+from app.harness.recovery import READ_ONLY_TOOLS
 from app.harness.tool_executor import (
     LOAD_TOOL,
     PENDING_QUESTION_TOOLS,
     PENDING_TOOL_NOT_ALLOWED,
     execute_tool,
 )
+from app.harness.tool_permissions import classify_action_request, resolve_order_focus, resolve_turn_intent
 from app.observability.tracing import emit_trace, new_run_id
 
-PENDING_QUESTION_TOOL_SCHEMAS = [
-    tool for tool in TOOLS if tool["function"]["name"] in PENDING_QUESTION_TOOLS
-]
-REFUND_ELIGIBILITY_TOOL_SCHEMAS = [
-    tool for tool in TOOLS if tool["function"]["name"] in {"check_refund_eligibility", "get_policy"}
-]
-BASE_MODEL_TOOLS = [tool for tool in TOOLS if tool["function"]["name"] != "cancel_order"]
-CANCEL_TOOL_SCHEMA = next(tool for tool in TOOLS if tool["function"]["name"] == "cancel_order")
+TURN_TOOL_NAMES = {
+    "read_only": READ_ONLY_TOOLS,
+    "pending_question": PENDING_QUESTION_TOOLS,
+    "refund_eligibility": {"check_refund_eligibility", "get_policy"},
+    "refund_apply": READ_ONLY_TOOLS | {"prepare_refund_confirmation"},
+    "refund_withdraw": READ_ONLY_TOOLS | {"withdraw_refund"},
+    "cancel_by_amount": READ_ONLY_TOOLS,
+}
+READ_ONLY_AMOUNT_TOOL = deepcopy(next(t for t in TOOLS if t["function"]["name"] == "find_orders_by_amount"))
+READ_ONLY_AMOUNT_TOOL["function"]["description"] = "按实付金额精确查找本人的订单。"
+for field in ("purpose", "reason"):
+    del READ_ONLY_AMOUNT_TOOL["function"]["parameters"]["properties"][field]
+
 LOAD_TOOL_SCHEMA = {
     "type": "function",
     "function": {
@@ -79,6 +90,25 @@ LOAD_TOOL_SCHEMA = {
         },
     },
 }
+
+
+def _turn_tools(intent: str, *, cancel_loaded: bool) -> list[dict]:
+    if intent == "cancel_by_id":
+        names = READ_ONLY_TOOLS | ({"cancel_order"} if cancel_loaded else {LOAD_TOOL})
+    else:
+        names = TURN_TOOL_NAMES[intent]
+    tools = []
+    for tool in TOOLS:
+        name = tool["function"]["name"]
+        if name in names:
+            if name == "find_orders_by_amount" and intent != "cancel_by_amount":
+                tool = READ_ONLY_AMOUNT_TOOL
+            tools.append(tool)
+    if LOAD_TOOL in names:
+        tools.append(LOAD_TOOL_SCHEMA)
+    return tools
+
+
 CONTEXT_BUDGET_ANSWER = "本轮上下文超出处理上限。请缩短输入，或把查询分成几次再试。"
 STEP_BUDGET_ANSWER = "本轮已达到执行步数上限，暂未能汇总结果。"
 STEP_SUMMARY_PROMPT = (
@@ -119,6 +149,7 @@ TOOL_FAILURE_ANSWERS = {
     "TOOL_BUSY": "当前数据库繁忙，本次操作未完成。请稍后重试。",
     "TOOL_ERROR": "工具执行失败，本次操作未完成。请稍后重试。",
     "ORDER_SELECTION_MISMATCH": "查询的订单号与按金额找到的订单不一致。请核对后提供订单号。",
+    "ACTION_ORDER_MISMATCH": "操作订单号与本轮指定的订单不一致，本次未执行。请核对订单号。",
 }
 
 
@@ -268,6 +299,15 @@ def format_confirmation_result(*, tool: str, result: dict) -> str:
     return f"未创建新的退款申请：{reason}"
 
 
+def _confirm_order_prompt(active: dict) -> str:
+    order_id = active["order_id"]
+    command = APPROVAL_COMMANDS[active["tool"]]
+    return (
+        f"本次未执行。待确认的操作仍属于订单 {order_id}。\n{active['summary']}\n"
+        f"请核对后点击该订单的确认卡，或完整回复“{command} {order_id}”。"
+    )
+
+
 def _handle_pending_confirmation(
     active: dict,
     user_message: str,
@@ -279,10 +319,23 @@ def _handle_pending_confirmation(
     """处理明确指令；返回 None 时，本轮继续只读问答。"""
     if active["status"] == "approved":
         return "当前线程有已批准且尚未结束的操作，请先处理该操作。"
-    if active["tool"] not in {"cancel_order", "create_refund", "cancel_refund"}:
+    if active["tool"] not in APPROVAL_COMMANDS:
         return "无法识别当前待确认操作，本次未执行。"
 
-    expected_intent = confirmation_command(user_message, tool=active["tool"])
+    if mentions_other_order(user_message, active["order_id"]):
+        note_order_switch(active)
+
+    target = targeted_approval(user_message)
+    if target is not None:
+        if target != (APPROVAL_COMMANDS[active["tool"]], active["order_id"].upper()):
+            return _confirm_order_prompt(active)
+        expected_intent = "approve"
+    else:
+        expected_intent = confirmation_command(user_message, tool=active["tool"])
+        if active["requires_order_id"] and (
+            confirmation_command(user_message) == "approve" or user_message.strip() == "确认"
+        ):
+            return _confirm_order_prompt(active)
     if expected_intent is None:
         return None
 
@@ -298,6 +351,8 @@ def _handle_pending_confirmation(
         intent=intent,
     )
     if intent != expected_intent:
+        if active["requires_order_id"]:
+            return _confirm_order_prompt(active)
         return (
             "尚未识别到明确的确认或拒绝决定，当前操作继续等待。\n"
             + _confirmation_answer(active)
@@ -322,7 +377,10 @@ def _handle_pending_confirmation(
             "create_refund": approve_refund_confirmation,
             "cancel_refund": approve_withdraw_confirmation,
         }[active["tool"]]
-        result = approve(**context, now=decision_time)
+        # 意图识别期间，另一个窗口可能已经切换订单。写事务内再次核对。
+        result = approve(**context, now=decision_time, implicit_order=target is None)
+        if result.get("error") == "CONFIRMATION_ORDER_REQUIRED":
+            return _confirm_order_prompt(active)
 
     emit_trace(
         "confirmation.decision",
@@ -377,6 +435,8 @@ def _pending_cancel_eligibility(
     result = check_cancel_eligibility(user_id=active["user_id"], order_id=order_id, now=now)
     if not result.get("ok"):
         return "未找到该订单。请核对订单号。"
+    if order_id != active["order_id"]:
+        note_order_switch(active)
     verdict = "可以取消" if result["eligible"] else "不能取消"
     return f"订单 {order_id} {verdict}。{result['reason']}"
 
@@ -595,14 +655,7 @@ def _execute(
 
     if active is not None:
         state.cancel_selection = None
-        if (
-            active["tool"] == "cancel_order" and state.last_queried_order_id
-            and state.last_queried_order_id != active["order_id"]
-            and confirmation_command(user_message, tool="cancel_order") == "approve"
-        ):
-            answer = f"请点击订单 {active['order_id']} 的确认卡执行取消。"
-        else:
-            answer = _handle_pending_confirmation(active, user_message, client, now=now, trace_id=trace_id)
+        answer = _handle_pending_confirmation(active, user_message, client, now=now, trace_id=trace_id)
         if answer is None and active["tool"] == "cancel_order" and active["status"] == "pending":
             answer = _pending_cancel_eligibility(user_message, active, state, now=current_time)
         if answer is not None:
@@ -622,7 +675,9 @@ def _execute(
         yield from _emit_answer(messages, answer, stream=stream)
         return answer
 
-    if not pending_question and has_context and confirmation_command(user_message) is not None:
+    if not pending_question and has_context and (
+        confirmation_command(user_message) is not None or targeted_approval(user_message) is not None
+    ):
         answer = "当前没有有效的待确认操作。请重新发起需要处理的操作。"
         yield from _emit_answer(messages, answer, stream=stream)
         return answer
@@ -658,7 +713,32 @@ def _execute(
             yield from _emit_answer(messages, answer, stream=stream)
             return answer
 
-    amount_cents = None if pending_question else cancel_amount_cents(user_message)
+    previous_user_message = next((
+        messages[index]["content"] for index in range(user_index - 1, -1, -1)
+        if messages[index]["role"] == "user"
+    ), "")
+    intent = resolve_turn_intent(user_message, previous_user_message, pending_question=pending_question)
+    action_order_id = None
+    focus = None
+    if active is not None and not active["requires_order_id"]:
+        focus = resolve_order_focus(
+            client, user_message, active["order_id"], timeout=budget.remaining_seconds(), trace_id=trace_id,
+        )
+        if focus != "same_order":
+            note_order_switch(active)
+            if focus == "switch_order":
+                answer = (
+                    f"订单 {active['order_id']} 的操作仍在等待确认，本次没有执行。"
+                    "请提供你现在想查询的订单号。如要继续原操作，请核对原确认卡或写明原订单号。"
+                )
+                yield from _emit_answer(messages, answer, stream=stream)
+                return answer
+    elif intent == "read_only":
+        intent, action_order_id = classify_action_request(
+            client, user_message, timeout=budget.remaining_seconds(), trace_id=trace_id,
+        )
+    cancel_needs_lookup = intent == "cancel_by_amount"
+    amount_cents = cancel_amount_cents(user_message) if cancel_needs_lookup else None
     if amount_cents is not None:
         lookup = _automatic_tool(
             call_tool, "find_orders_by_amount",
@@ -671,22 +751,7 @@ def _execute(
     logistics_order_id = None
     checkpoint_amount = logistics_query_amount_cents(user_message) if save_checkpoint else None
     looked_up_order = False
-    previous_user_message = next((
-        messages[index]["content"] for index in range(user_index - 1, -1, -1)
-        if messages[index]["role"] == "user"
-    ), "")
-    cancel_requested = not pending_question and requests_order_cancellation(
-        user_message, previous_user_message,
-    )
-    cancel_needs_lookup = cancel_requested and requires_cancel_lookup(user_message)
-    if pending_question:
-        exposed_tools = PENDING_QUESTION_TOOL_SCHEMAS
-    elif asks_refund_eligibility(user_message):
-        exposed_tools = REFUND_ELIGIBILITY_TOOL_SCHEMAS
-    elif cancel_requested and not cancel_needs_lookup:
-        exposed_tools = [*BASE_MODEL_TOOLS, LOAD_TOOL_SCHEMA]
-    else:
-        exposed_tools = BASE_MODEL_TOOLS
+    cancel_loaded = False
     max_context_bytes = int(os.environ.get("AGENT_CONTEXT_MAX_BYTES", MAX_CONTEXT_BYTES))
     for step in range(max_steps + 1):
         summary_only = step == max_steps
@@ -695,8 +760,12 @@ def _execute(
             yield from _emit_answer(messages, answer, stream=stream)
             return answer
 
-        tools = [] if summary_only else exposed_tools
+        tools = [] if summary_only else _turn_tools(intent, cancel_loaded=cancel_loaded)
         system_addendum = PENDING_QUESTION_PROMPT if pending_question else None
+        if focus == "uncertain":
+            system_addendum += "尚未确定用户所指的订单。需要具体订单时先追问订单号，不要默认使用待确认订单。"
+        if intent == "read_only":
+            system_addendum = READ_ONLY_PROMPT
         if summary_only:
             emit_trace("budget.exceeded", run_id=trace_id, step=step, kind="steps", **budget.snapshot())
             system_addendum = (
@@ -744,7 +813,7 @@ def _execute(
         model_status = "ok"
         message = None
         streamed_parts: list[str] = []
-        buffer_tool_turns = pending_question or cancel_requested or summary_only
+        buffer_tool_turns = pending_question or intent in {"cancel_by_id", "cancel_by_amount"} or summary_only
         try:
             if stream:
                 for kind, value in stream_model(client, window, tools, **model_options):
@@ -844,12 +913,13 @@ def _execute(
                 result = call_tool(
                     tool_call, logistics_order_id=logistics_order_id,
                     allowed_tools=allowed_tools, allow_cancel_lookup=cancel_needs_lookup,
+                    action_order_id=action_order_id,
                 )
                 if result.get("ok"):
                     name = tool_call.function.name
                     if name == LOAD_TOOL:
                         # 当前批次继续使用 allowed_tools，新名单从下次模型调用生效。
-                        exposed_tools = [*BASE_MODEL_TOOLS, CANCEL_TOOL_SCHEMA]
+                        cancel_loaded = True
                         emit_trace("tool.loaded", run_id=trace_id, step=step, tool=result["loaded_tool"])
                     elif name in {
                         "get_order", "get_logistics", "get_refund_status", "check_refund_eligibility",
@@ -857,6 +927,8 @@ def _execute(
                         order = result.get("order", {}) if name == "get_order" else result
                         if order_id := order.get("order_id"):
                             state.last_queried_order_id = order_id
+                            if active is not None and order_id != active["order_id"]:
+                                note_order_switch(active)
                     elif name in {"list_orders", "list_refunds", "list_refund_eligibility"}:
                         state.logistics_candidate_order_ids = None
                 if result.get("status") == "awaiting_confirmation":

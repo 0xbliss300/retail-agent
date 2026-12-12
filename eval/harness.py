@@ -31,6 +31,10 @@ class ScriptedClient:
         self.chat = self
         self.completions = self
 
+    def with_options(self, *, timeout: float, max_retries: int):
+        """离线响应不发网络请求，兼容有时间预算的分类调用。"""
+        return self
+
     def create(self, **kwargs):
         if not self._messages:
             raise RuntimeError("脚本化模型没有更多响应")

@@ -14,6 +14,7 @@ from app.business.repository import (
     get_order_for_user,
     get_pending_confirmations_for_user,
     insert_pending_confirmation,
+    require_confirmation_order_id,
 )
 from app.business.service import check_cancel_eligibility, check_refund_eligibility
 from app.storage.database import get_connection
@@ -83,6 +84,19 @@ def load_active_confirmation(
             if _expire_if_due(conn, record, now):
                 return None
             return record
+    finally:
+        conn.close()
+
+
+def note_order_switch(active: dict) -> None:
+    """切换订单后直到本次确认结束都要求指明目标，独立于对话历史保存。"""
+    if active["status"] != "pending" or active["requires_order_id"]:
+        return
+    conn = get_connection()
+    try:
+        with conn:
+            require_confirmation_order_id(conn, active)
+        active["requires_order_id"] = 1
     finally:
         conn.close()
 

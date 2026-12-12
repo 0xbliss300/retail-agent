@@ -310,6 +310,16 @@ def get_active_confirmation_for_context(    conn: sqlite3.Connection,
     return dict(row) if row is not None else None
 
 
+def require_confirmation_order_id(conn: sqlite3.Connection, record: dict) -> None:
+    """只收紧当前未决确认的文字批准条件，不改变操作目标或状态。"""
+    conn.execute("""
+        UPDATE confirmations SET requires_order_id = 1
+        WHERE confirmation_id = :confirmation_id AND user_id = :user_id
+          AND session_id = :session_id AND thread_id = :thread_id
+          AND status = 'pending' AND requires_order_id = 0
+    """, record)
+
+
 def close_pending_confirmation(
     conn: sqlite3.Connection,
     *,

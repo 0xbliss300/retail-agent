@@ -7,6 +7,23 @@
 
 当前包含 40 条用例，支持每条用例重复运行和指标汇总。
 
+## 01 和 02 联合验收
+
+这条独立用例通过 `send_message()` 调用项目已配置的模型，使用临时 SQLite 和独立 Trace。需要先配置下方的三个模型环境变量。默认 pytest 不会发出此用例的网络请求。手动开启后会消耗模型额度。
+
+```powershell
+$env:RUN_LIVE_INTENT = "1"
+try {
+    conda run --no-capture-output -n retail-agent python -m pytest -s tests/test_llm_eval.py::test_live_hybrid_intent
+} finally {
+    Remove-Item Env:RUN_LIVE_INTENT
+}
+```
+
+用例先查 ORD-4002 退款进度，再以口语要求退款。确认卡生成后，用户说“我说的是昨天买的那个”。随后只说“确认提交”应被拦截，直到“确认提交 ORD-4002”才允许创建一条模拟申请。用例检查实际工具调用、两次分类结果、确认状态和退款记录，不改动本地业务库。单次通过只代表本次样例执行成功。
+
+分类事件 `turn.intent` 记录模式、意图、耗时和状态，不记录原话。每轮最多增加一次分类调用，超时取剩余时间与 12 秒中的较小值，不重试。超过 1000 字符的输入跳过辅助分类，按不能确定处理。这些限制只针对辅助分类请求。
+
 ## 运行
 
 先确认项目根目录 `.env` 中有：

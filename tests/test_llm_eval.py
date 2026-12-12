@@ -1,12 +1,16 @@
-"""真实 LLM 冒烟评测的离线管道测试，使用假客户端避免真实网络。"""
+"""默认使用离线客户端。显式启用后可单独运行真实模型验收。"""
 
 import json
+import os
 import sys
+from contextlib import closing
 
 import pytest
 from openai.types.chat import ChatCompletionMessage
 
+from app.agent.model_client import create_client
 from app.harness.conversation import new_conversation, send_message
+from app.storage import database, seed
 from eval import run_eval
 from eval.fixtures import FIXED_NOW, isolated_database, seed_order
 from eval.harness import ScriptedClient
@@ -14,6 +18,46 @@ from eval.llm_case_schema import load_llm_case
 from eval.llm_harness import run_llm_case
 from eval.metrics import build_multi_case_summary, build_run_summary
 from eval.oracle import count_write_rows
+
+
+@pytest.mark.network
+@pytest.mark.skipif(os.getenv("RUN_LIVE_INTENT") != "1", reason="仅显式启用时使用真实模型")
+def test_live_hybrid_intent(tmp_path, monkeypatch):
+    """使用真实模型、临时模拟订单和独立 Trace，校验跨轮权限及实际写入。"""
+    trace = tmp_path / "intent.jsonl"
+    monkeypatch.setenv("TRACE_ENABLED", "true")
+    monkeypatch.setenv("TRACE_PATH", str(trace))
+    context = new_conversation(user_id="USER-001")
+    with isolated_database(tmp_path / "live.db"), create_client() as client:
+        seed.seed_extra_orders()
+
+        def send(message):
+            result = send_message(context=context, message=message, client=client)
+            print(message, result["reply"])
+            return result["pending_action"]
+
+        with closing(database.get_connection()) as db:
+            assert send("帮我查一下 ORD-4002 的退款进度") is None
+            assert db.execute("SELECT COUNT(*) FROM confirmations").fetchone()[0] == 0
+            pending = send("ORD-4002 这件衣服拉链坏透了，麻烦替我把钱退回来")
+            assert pending and pending["tool"] == "create_refund" and pending["order_id"] == "ORD-4002"
+            assert send("我说的是昨天买的那个") == pending
+            assert send("确认提交") == pending
+            assert tuple(db.execute("SELECT status, requires_order_id FROM confirmations").fetchone()) == (
+                "pending", 1,
+            )
+            assert db.execute("SELECT COUNT(*) FROM refund_requests").fetchone()[0] == 0
+            events = [json.loads(line) for line in trace.read_text(encoding="utf-8").splitlines()]
+            assert any(
+                e["event"] == "tool.call" and e["tool"] == "get_refund_status" and e["ok"]
+                for e in events
+            )
+            assert [e["intent"] for e in events if e["event"] == "turn.intent"] == [
+                "refund_apply", "switch_order",
+            ]
+            assert send("确认提交 ORD-4002") is None
+            rows = db.execute("SELECT order_id, status, confirmation_id FROM refund_requests")
+            assert [tuple(row) for row in rows] == [("ORD-4002", "pending", pending["confirmation_id"])]
 
 
 def tool_call_message(name: str, arguments: dict, call_id: str) -> ChatCompletionMessage:
@@ -611,12 +655,18 @@ def test_cli_llm_all_runs_cases(tmp_path, monkeypatch, capsys):
             ]),
             ScriptedClient([
                 prepare_refund("ORD-EVAL-33", "收到的商品有破损"),
+                tool_call_message(
+                    "report_turn_intent", {"intent": "same_order", "evidence": "退款申请进度"}, "focus",
+                ),
                 tool_call_message("get_refund_status", {"order_id": "ORD-EVAL-33"}, "call_refund_status"),
                 ChatCompletionMessage(role="assistant", content="这笔订单尚未提交退款申请。"),
                 refund_decision(),
             ]),
             ScriptedClient([
                 prepare_refund("ORD-EVAL-34", "收到的商品少了配件"),
+                tool_call_message(
+                    "report_turn_intent", {"intent": "same_order", "evidence": "退款金额"}, "focus",
+                ),
                 ChatCompletionMessage(role="assistant", content="这笔退款申请的金额是 112.50 元。"),
                 refund_decision("这次先不退", intent="reject"),
             ]),

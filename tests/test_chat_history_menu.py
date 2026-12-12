@@ -9,6 +9,7 @@ from pathlib import Path
 import pytest
 from openai.types.chat import ChatCompletionMessage
 
+from app.agent.prompts import READ_ONLY_PROMPT
 from app.business.service import approve_refund_confirmation
 from app.harness.confirmation import prepare_refund_confirmation
 from app.storage import database, persistence
@@ -137,7 +138,7 @@ def test_history_only_conversation_restores_context_and_saves_next_version(histo
     inputs(monkeypatch, ["1", "这个订单多少钱？", "exit"])
 
     def model(client, messages, tools):
-        assert messages[0]["content"] == demo_chat.SYSTEM_PROMPT
+        assert messages[0]["content"] == f"{demo_chat.SYSTEM_PROMPT}\n\n{READ_ONLY_PROMPT}"
         assert messages[1] == {"role": "user", "content": "查 ORD-1001"}
         assert messages[2]["content"] == "订单已支付，实付99元。"
         assert messages[-1]["content"] == "这个订单多少钱？"
@@ -149,6 +150,7 @@ def test_history_only_conversation_restores_context_and_saves_next_version(histo
 
     loaded = persistence.load_conversation(**context)
     assert loaded["version"] == 2
+    assert loaded["messages"][0]["content"] == demo_chat.SYSTEM_PROMPT
     assert loaded["messages"][-1]["content"] == "实付99元。"
     assert "查 ORD-1001" in capsys.readouterr().out
 

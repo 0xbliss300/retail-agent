@@ -1,20 +1,37 @@
 """识别本轮用户对待确认操作的态度，不执行数据库操作。"""
 
 import json
+import re
 
 from app.agent.model_client import request_model
 
+APPROVAL_COMMANDS = {
+    "cancel_order": "确认取消",
+    "create_refund": "确认提交",
+    "cancel_refund": "确认撤回",
+}
+_TARGETED_APPROVAL = re.compile(
+    rf"({'|'.join(APPROVAL_COMMANDS.values())})\s*(?:订单\s*)?((?ai:ORD-[A-Z0-9]+(?:-[A-Z0-9]+)*))"
+)
+
+
+def targeted_approval(message: str) -> tuple[str, str] | None:
+    """只接受完整的“操作指令 + 单个订单号”，不从复合句中截取批准。"""
+    match = _TARGETED_APPROVAL.fullmatch(message.strip().rstrip("。.!！").rstrip())
+    return (match[1], match[2].upper()) if match else None
+
+
 CONFIRMATION_COMMANDS = {
     "cancel_order": {
-        "确认取消": "approve", "确定取消该订单": "approve",
+        APPROVAL_COMMANDS["cancel_order"]: "approve", "确定取消该订单": "approve",
         "算了不取消了": "reject", "不取消了": "reject", "保留这个订单": "reject",
     },
     "create_refund": {
-        "确认提交": "approve", "同意提交这笔申请": "approve",
+        APPROVAL_COMMANDS["create_refund"]: "approve", "同意提交这笔申请": "approve",
         "算了不申请了": "reject", "不申请了": "reject", "这次先不退": "reject",
     },
     "cancel_refund": {
-        "确认撤回": "approve", "算了不撤了": "reject", "不撤了": "reject",
+        APPROVAL_COMMANDS["cancel_refund"]: "approve", "算了不撤了": "reject", "不撤了": "reject",
     },
 }
 

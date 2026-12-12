@@ -45,9 +45,11 @@ def check_cancel_eligibility(
 
 def approve_cancel_confirmation(
     *, user_id: str, session_id: str, thread_id: str, confirmation_id: str, now: datetime,
+    implicit_order: bool = False,
 ) -> dict:
     return cancellation.approve_cancel_confirmation(
         user_id=user_id, session_id=session_id, thread_id=thread_id, confirmation_id=confirmation_id, now=now,
+        implicit_order=implicit_order,
     )
 
 
@@ -335,6 +337,7 @@ def approve_refund_confirmation(
     thread_id: str,
     confirmation_id: str,
     now: datetime,
+    implicit_order: bool = False,
 ) -> dict:
     """供可信入口在用户明确确认后调用；不直接开放给模型。"""
     context = {
@@ -374,6 +377,8 @@ def approve_refund_confirmation(
 
             if record["status"] != "pending":
                 return {"ok": False, "error": "CONFIRMATION_NOT_PENDING"}
+            if implicit_order and record["requires_order_id"]:
+                return {"ok": False, "error": "CONFIRMATION_ORDER_REQUIRED"}
 
             expires_at = datetime.fromisoformat(record["expires_at"])
             if expires_at.tzinfo is None or expires_at.utcoffset() is None:
@@ -499,6 +504,7 @@ def approve_withdraw_confirmation(
     thread_id: str,
     confirmation_id: str,
     now: datetime,
+    implicit_order: bool = False,
 ) -> dict:
     """供可信入口在用户确认后撤回尚未处理的售后申请；不开放给模型。"""
     context = {
@@ -538,6 +544,8 @@ def approve_withdraw_confirmation(
                 return {"ok": False, "error": "CONFIRMATION_EXPIRED"}
             if record["status"] != "pending":
                 return {"ok": False, "error": "CONFIRMATION_NOT_PENDING"}
+            if implicit_order and record["requires_order_id"]:
+                return {"ok": False, "error": "CONFIRMATION_ORDER_REQUIRED"}
 
             params = _withdraw_params(record)
             if params is None:

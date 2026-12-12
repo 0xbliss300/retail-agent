@@ -112,6 +112,7 @@ def approve_cancel_confirmation(
     thread_id: str,
     confirmation_id: str,
     now: datetime,
+    implicit_order: bool = False,
 ) -> dict:
     """仅供可信入口在用户明确确认后调用，不向模型开放批准凭证。"""
     context = {
@@ -156,6 +157,8 @@ def approve_cancel_confirmation(
                 return {"ok": False, "error": "CONFIRMATION_EXPIRED"}
             if record["status"] != "pending":
                 return {"ok": False, "error": "CONFIRMATION_NOT_PENDING"}
+            if implicit_order and record["requires_order_id"]:
+                return {"ok": False, "error": "CONFIRMATION_ORDER_REQUIRED"}
             try:
                 expires = datetime.fromisoformat(record["expires_at"])
                 created = datetime.fromisoformat(record["created_at"])

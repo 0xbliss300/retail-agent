@@ -5,6 +5,7 @@ import sqlite3
 from datetime import UTC, datetime
 from uuid import uuid4
 
+from app.agent.confirmation_intent import APPROVAL_COMMANDS
 from app.agent.model_client import create_client
 from app.agent.prompts import SYSTEM_PROMPT
 from app.harness.confirmation import (
@@ -203,7 +204,10 @@ def main(argv: list[str] | None = None):
         print(f"确认编号：{active['confirmation_id']}")
         print(active["summary"])
         print(f"有效期至：{active['expires_at']}")
-        print("你可以确认取消，或拒绝本次操作。" if is_cancel else "你可以确认提交，或拒绝本次申请。")
+        command = APPROVAL_COMMANDS[active["tool"]]
+        if active["requires_order_id"]:
+            command += f" {active['order_id']}"
+        print(f"如要继续，请核对后回复“{command}”。")
 
     context.update(
         messages=messages,

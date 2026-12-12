@@ -244,6 +244,7 @@ def execute_tool(
     now: datetime | None = None,
     trace_id: str | None = None,
     logistics_order_id: str | None = None,
+    action_order_id: str | None = None,
     expected_cancel_amount: int | None = None,
     pending_question: bool = False,
     allowed_tools: frozenset[str] | None = None,
@@ -280,6 +281,9 @@ def execute_tool(
         and name == "find_orders_by_amount" and args.get("purpose") == "cancel_order"
     ):
         return _rejected(name, TOOL_NOT_ALLOWED, trace_id)
+
+    if name in WRITE_TOOLS and action_order_id is not None and args.get("order_id") != action_order_id:
+        return _rejected(name, "ACTION_ORDER_MISMATCH", trace_id)
 
     if (
         name == "get_logistics"

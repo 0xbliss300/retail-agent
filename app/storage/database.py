@@ -388,6 +388,25 @@ def migrate_withdraw_refund(conn: sqlite3.Connection) -> None:
         """)
 
 
+def migrate_confirmation_target(conn: sqlite3.Connection) -> None:
+    """跨订单后，限制跟随本次确认编号，不受聊天历史保存结果影响。"""
+    if any(row[1] == "requires_order_id" for row in conn.execute("PRAGMA table_info(confirmations)")):
+        return
+    conn.execute("""
+        ALTER TABLE confirmations ADD COLUMN requires_order_id INTEGER NOT NULL DEFAULT 0
+        CHECK (requires_order_id IN (0, 1))
+    """)
+    # 升级前已有的确认沿用聊天中记录的跨订单状态。
+    conn.execute("""
+        UPDATE confirmations SET requires_order_id = 1
+        WHERE status = 'pending' AND EXISTS (
+            SELECT 1 FROM chat_threads t
+            WHERE t.user_id = confirmations.user_id AND t.session_id = confirmations.session_id
+              AND t.thread_id = confirmations.thread_id AND t.last_queried_order_id <> confirmations.order_id
+        )
+    """)
+
+
 def init_db():
     conn = get_connection()
     # 重建表期间必须关闭外键；关闭状态只在当前连接有效。
@@ -425,6 +444,7 @@ def init_db():
         migrate_cancellation(conn)
         migrate_refund_settlements(conn)
         migrate_withdraw_refund(conn)
+        migrate_confirmation_target(conn)
         migrate_return_requests(conn)
 
         conn.executemany(
